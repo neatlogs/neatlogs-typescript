@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ReadableSpan, SpanExporter } from "@opentelemetry/sdk-trace-base";
 import type { ExportResult } from "@opentelemetry/core";
+import { ProtobufTraceSerializer } from "@opentelemetry/otlp-transformer";
 import {
   InMemoryLogRecordExporter,
   SimpleLogRecordProcessor,
@@ -416,16 +417,21 @@ describe("Client", () => {
     }
     await client.flush();
 
-    const exportedNames = batches
-      .flat()
-      .map((span) => span.name)
-      .filter((name) => name.startsWith("client-span-"));
-    expect(exportedNames).toEqual([
-      "client-span-0",
-      "client-span-1",
-      "client-span-2",
+    expect(batches.map((batch) => batch.map((span) => span.name))).toEqual([
+      ["client-span-0"],
+      ["client-span-1"],
+      ["client-span-2", "neatlogs.trace.complete"],
+      ["neatlogs.trace.complete", "neatlogs.trace.complete"],
     ]);
-    // 3 spans of >1200 bytes each cannot fit in a single 2500-byte batch.
-    expect(batches.length).toBeGreaterThanOrEqual(2);
+
+    const unsplitEncoded = ProtobufTraceSerializer.serializeRequest(batches.flat());
+    expect(unsplitEncoded).toBeDefined();
+    expect(unsplitEncoded!.byteLength).toBeGreaterThan(2500);
+
+    for (const batch of batches) {
+      const encoded = ProtobufTraceSerializer.serializeRequest(batch);
+      expect(encoded).toBeDefined();
+      expect(encoded!.byteLength).toBeLessThanOrEqual(2500);
+    }
   });
 });

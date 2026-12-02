@@ -1,3 +1,10 @@
+/**
+ * fault-injection-tests exemption (*.fault.test.ts):
+ * Deterministic fault-injection tests for ByteLimitedSpanExporter failure seams
+ * that a real OTLP stack cannot produce on demand (synchronous inner exporter
+ * throws and OTLP protobuf serializer failures). Only one seam is faked per test;
+ * all other exporter, tracer, and diagnostics paths stay real.
+ */
 import { ROOT_CONTEXT } from '@opentelemetry/api';
 import { ExportResultCode, type ExportResult } from '@opentelemetry/core';
 import { ProtobufTraceSerializer } from '@opentelemetry/otlp-transformer';
@@ -120,4 +127,101 @@ describe('ByteLimitedSpanExporter fault injection', () => {
       lastUploadFailureReason: 'encode_failed',
     });
   });
+
+  it('protobuf serialization throws on a poison span inside [a, poison, b]; export records encode_failed, delivers healthy spans a and b without overflow upload, and returns FAILED', async () => {
+    const [a, poison, b] = await finishedSpans(3, 64);
+    const budget = ByteLimitedSpanExporter.encodedUpperBound(a) * 4;
+    const diagnostics = new DeliveryDiagnostics();
+    const delivered: ReadableSpan[][] = [];
+    const uploadSpy = vi.fn();
+
+    const authority: UploadAuthority = {
+      available: true,
+      unavailableReason: '',
+      maxPayloadBytes: 1024 * 1024,
+      upload: uploadSpy,
+    };
+    const sink: SpanExporter = {
+      export(batch, callback) {
+        delivered.push([...batch]);
+        callback({ code: ExportResultCode.SUCCESS });
+      },
+      async shutdown() {},
+    };
+
+    // Seam faked: ProtobufTraceSerializer.serializeRequest throws on the middle poison span only.
+    const realSerialize = ProtobufTraceSerializer.serializeRequest.bind(ProtobufTraceSerializer);
+    vi.spyOn(ProtobufTraceSerializer, 'serializeRequest').mockImplementation((input) => {
+      if (input.length === 1 && input[0] === poison) {
+        throw new Error('simulated protobuf encode crash');
+      }
+      return realSerialize(input);
+    });
+
+    const exporter = new ByteLimitedSpanExporter(sink, budget, diagnostics, authority);
+    const result = await runExport(exporter, [a, poison, b]);
+
+    expect(result.code).toBe(ExportResultCode.FAILED);
+    expect(result.error).toBeInstanceOf(Error);
+    expect(uploadSpy).not.toHaveBeenCalled();
+    expect(delivered).toEqual([[a], [b]]);
+    expect(delivered.flat().map((span) => span.name)).toEqual(['fault-span-0', 'fault-span-2']);
+    expect(diagnostics.snapshot()).toMatchObject({
+      spanOverflowUploads: 0,
+      spanOverflowUnavailable: 0,
+      spanOverflowFailures: 1,
+      spanExportFailures: 1,
+      lastUploadFailureStage: 'prepare',
+      lastUploadFailureReason: 'encode_failed',
+    });
+  });
+
+  it.each(['returns undefined', 'throws'] as const)(
+    'protobuf serialization %s under default disabled upload authority; export records encode_failed instead of telemetry_uploads_disabled, delivers healthy siblings, and returns FAILED',
+    async (failureMode) => {
+      const [before, badSpan, after] = await finishedSpans(3, 64);
+      const budget = ByteLimitedSpanExporter.encodedUpperBound(before) * 4;
+      const diagnostics = new DeliveryDiagnostics();
+      const delivered: ReadableSpan[][] = [];
+
+      const sink: SpanExporter = {
+        export(batch, callback) {
+          delivered.push([...batch]);
+          callback({ code: ExportResultCode.SUCCESS });
+        },
+        async shutdown() {},
+      };
+
+      // Seam faked: ProtobufTraceSerializer.serializeRequest fails for badSpan under default DisabledUploadAuthority.
+      const realSerialize = ProtobufTraceSerializer.serializeRequest.bind(ProtobufTraceSerializer);
+      vi.spyOn(ProtobufTraceSerializer, 'serializeRequest').mockImplementation((input) => {
+        if (input.length === 1 && input[0] === badSpan) {
+          if (failureMode === 'throws') {
+            throw new Error('simulated protobuf encode crash');
+          }
+          return undefined;
+        }
+        return realSerialize(input);
+      });
+
+      const exporter = new ByteLimitedSpanExporter(sink, budget, diagnostics);
+      const result = await runExport(exporter, [before, badSpan, after]);
+
+      expect(result.code).toBe(ExportResultCode.FAILED);
+      expect(delivered).toEqual([[before], [after]]);
+      expect(diagnostics.snapshot()).toMatchObject({
+        uploadAuthorityAvailable: false,
+        uploadAuthorityReason: 'telemetry_uploads_disabled',
+        spanOverflowUploads: 0,
+        spanOverflowUnavailable: 0,
+        spanOverflowFailures: 1,
+        spanExportFailures: 1,
+        lastUploadFailureStage: 'prepare',
+        lastUploadFailureReason: 'encode_failed',
+      });
+      expect(diagnostics.snapshot().lastUploadFailureReason).not.toBe(
+        'telemetry_uploads_disabled',
+      );
+    },
+  );
 });
