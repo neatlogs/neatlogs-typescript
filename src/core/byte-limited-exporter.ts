@@ -161,7 +161,13 @@ export class ByteLimitedSpanExporter implements SpanExporter {
       );
       return false;
     }
-    const content = ByteLimitedSpanExporter.encoded(span);
+    let content: Uint8Array;
+    try {
+      content = ByteLimitedSpanExporter.encoded(span);
+    } catch {
+      this.recordOverflowFailure("prepare", "encode_failed");
+      return false;
+    }
     if (deadlineUnixMs <= Date.now()) {
       this.recordOverflowFailure("prepare", "overflow_export_deadline_exceeded");
       return false;

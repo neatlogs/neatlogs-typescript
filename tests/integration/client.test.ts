@@ -373,4 +373,59 @@ describe("Client", () => {
       else process.env.OTEL_RESOURCE_ATTRIBUTES = previous;
     }
   });
+
+  it.each([0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY])(
+    "rejects invalid maxExportBytes %s before creating a provider",
+    (maxExportBytes) => {
+      expect(
+        () =>
+          new Client({
+            apiKey: "unused",
+            workflowName: "invalid-byte-limit",
+            disableExport: true,
+            maxExportBytes,
+          }),
+      ).toThrow("maxExportBytes must be a positive safe integer");
+    },
+  );
+
+  it("splits multi-span batches in Client using configured maxExportBytes", async () => {
+    const batches: ReadableSpan[][] = [];
+    const exporter: SpanExporter = {
+      export(spans, callback) {
+        batches.push([...spans]);
+        callback({ code: 0 });
+      },
+      async shutdown() {},
+      async forceFlush() {},
+    };
+    const client = new Client({
+      apiKey: "unused",
+      workflowName: "byte-limited-client",
+      spanExporter: exporter,
+      maxExportBytes: 2500,
+      flushInterval: 60,
+    });
+    clients.push(client);
+
+    const tracer = client.getTracer("byte-limit-integration");
+    for (let index = 0; index < 3; index += 1) {
+      const s = tracer.startSpan(`client-span-${index}`);
+      s.setAttribute("neatlogs.llm.input", "a".repeat(1200));
+      s.end();
+    }
+    await client.flush();
+
+    const exportedNames = batches
+      .flat()
+      .map((span) => span.name)
+      .filter((name) => name.startsWith("client-span-"));
+    expect(exportedNames).toEqual([
+      "client-span-0",
+      "client-span-1",
+      "client-span-2",
+    ]);
+    // 3 spans of >1200 bytes each cannot fit in a single 2500-byte batch.
+    expect(batches.length).toBeGreaterThanOrEqual(2);
+  });
 });

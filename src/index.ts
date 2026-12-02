@@ -162,6 +162,10 @@ export type {
 export type { DeliveryDiagnosticsSnapshot } from "./core/delivery-diagnostics.js";
 export type { FlushAllResult, FlushOutcome } from "./init.js";
 export {
+  ByteLimitedSpanExporter,
+  DEFAULT_MAX_EXPORT_BYTES,
+} from "./core/byte-limited-exporter.js";
+export {
   HttpUploadAuthority,
   DisabledUploadAuthority,
   TelemetryUploadError,
