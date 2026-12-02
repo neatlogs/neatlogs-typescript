@@ -488,4 +488,17 @@ describe('shutdown() edge cases', () => {
     expect(getSessionConfig().workflowName).toBe('wf-second');
     await shutdown();
   });
+
+  it('validates maxExportBytes in init() and accepts positive safe integers', async () => {
+    for (const invalid of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+      await expect(
+        init({ apiKey: 'key-invalid', disableExport: true, maxExportBytes: invalid }),
+      ).rejects.toThrow(RangeError);
+    }
+
+    await expect(
+      init({ apiKey: 'key-valid', disableExport: false, maxExportBytes: 64 * 1024 }),
+    ).resolves.toBeUndefined();
+    await shutdown();
+  });
 });
