@@ -40,7 +40,18 @@ export interface CreateAITelemetryOptions {
    * Laminar). Native AI SDK spans are mirrored to both isolated pipelines.
    */
   tracer?: Tracer;
+  /**
+   * The `OpenTelemetry` integration class from `@ai-sdk/otel` (AI SDK v7). Pass it in
+   * bundled runtimes such as Cloudflare Workers, where the SDK cannot load the
+   * optional peer at runtime: `import { OpenTelemetry } from '@ai-sdk/otel'`.
+   */
+  openTelemetry?: AISDKOpenTelemetry;
 }
+
+type AISDKOpenTelemetry = new (options: {
+  tracer: Tracer;
+  enrichSpan: () => Record<string, AttributeValue>;
+}) => unknown;
 
 export interface AITelemetryConfig {
   isEnabled: true;
@@ -77,13 +88,17 @@ class LazyV7OpenTelemetryIntegration {
   constructor(
     private readonly tracer: Tracer,
     private readonly metadata: Record<string, AttributeValue>,
+    private readonly openTelemetry?: AISDKOpenTelemetry,
   ) {}
 
   private getDelegate(): Promise<Record<string, any>> {
     // Keep the v7-only adapter out of TypeScript's eager module resolution.
     // npm skips this optional dependency on Node 18/20 because AI SDK v7 and
     // @ai-sdk/otel require Node 22; v6 consumers must still be able to build.
-    return (this.delegatePromise ??= import(AI_SDK_OTEL_MODULE)
+    const integration = this.openTelemetry
+      ? Promise.resolve({ OpenTelemetry: this.openTelemetry })
+      : import(AI_SDK_OTEL_MODULE) as Promise<{ OpenTelemetry: AISDKOpenTelemetry }>;
+    return (this.delegatePromise ??= integration
       .then(({ OpenTelemetry }) =>
         new OpenTelemetry({
           tracer: this.tracer,
@@ -183,7 +198,7 @@ export function createAITelemetry(
     // The marker is an implementation detail used only when Neatlogs owns the
     // telemetry stream. Do not leak it into caller-owned providers.
     metadata,
-    integrations: [new LazyV7OpenTelemetryIntegration(tracer, metadata)],
+    integrations: [new LazyV7OpenTelemetryIntegration(tracer, metadata, opts.openTelemetry)],
   };
 }
 

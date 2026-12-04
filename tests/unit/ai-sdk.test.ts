@@ -238,6 +238,34 @@ describe('wrapAISDK', () => {
     expect(caller.attributes.sessionId).toBe('session-v7');
   });
 
+  it('uses a supplied AI SDK v7 OpenTelemetry class instead of loading the optional peer', async () => {
+    const received: Array<{ method: string; event: unknown }> = [];
+    let options: { tracer: Tracer; enrichSpan: () => Record<string, unknown> } | undefined;
+    class SuppliedOpenTelemetry {
+      constructor(value: typeof options) {
+        options = value;
+      }
+      onStart(event: unknown) {
+        received.push({ method: 'onStart', event });
+      }
+      executeLanguageModelCall(call: { execute: () => PromiseLike<string> }) {
+        received.push({ method: 'executeLanguageModelCall', event: undefined });
+        return call.execute();
+      }
+    }
+    const cfg = createAITelemetry({ functionId: 'bundled-runtime', openTelemetry: SuppliedOpenTelemetry });
+    const integration = cfg.integrations[0] as unknown as {
+      onStart(event: unknown): Promise<void>;
+      executeLanguageModelCall(call: { execute: () => PromiseLike<string> }): Promise<string>;
+    };
+
+    await integration.onStart({ functionId: 'bundled-runtime' });
+    expect(await integration.executeLanguageModelCall({ execute: async () => 'model output' })).toBe('model output');
+    expect(options?.tracer).toBe(cfg.tracer);
+    expect(options?.enrichSpan()).toMatchObject({ neatlogsWrapped: true });
+    expect(received.map((entry) => entry.method)).toEqual(['onStart', 'executeLanguageModelCall']);
+  });
+
   it('preserves and merges caller-supplied telemetry metadata', () => {
     const cfg: TelemetrySettings = createAITelemetry({
       functionId: 'creator-search',
