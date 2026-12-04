@@ -170,6 +170,57 @@ describe("Neatlogs browser SDK — startTrace/finish (streaming)", () => {
     expect(body.kind).toBe("LLM");
     expect(typeof body.start).toBe("string");
     expect(typeof body.end).toBe("string");
+    expect(body.trace_id).toBeUndefined();
+    expect(body.span_id).toBeUndefined();
+  });
+
+  it("exposes traceparent before the request and sends the same IDs on finish", async () => {
+    const nl = new Neatlogs({ apiKey: "k" });
+    const turn = nl.startTrace({ name: "chat" }, { distributed: true });
+    expect(calls).toHaveLength(0);
+    expect(turn.traceId).toMatch(/^[0-9a-f]{32}$/);
+    expect(turn.spanId).toMatch(/^[0-9a-f]{16}$/);
+    expect(turn.traceparent).toBe(`00-${turn.traceId}-${turn.spanId}-01`);
+    vi.mocked(globalThis.fetch).mockImplementationOnce(async (url, init) => {
+      calls.push({ url: String(url), init });
+      return new Response(JSON.stringify({ trace_id: turn.traceId, span_id: turn.spanId, spans: 1 }));
+    });
+    expect(await turn.finish({ output: "converted" })).toEqual({ ok: true, trace_id: turn.traceId, span_id: turn.spanId, spans: 1 });
+    expect(bodyOf()).toMatchObject({ trace_id: turn.traceId, span_id: turn.spanId, output: "converted" });
+  });
+
+  it("sends the child steps and failure recorded before finish", async () => {
+    const nl = new Neatlogs({ apiKey: "k" });
+    const turn = nl.startTrace({ name: "chat", kind: "WORKFLOW", input: "q" }, { distributed: true });
+    vi.mocked(globalThis.fetch).mockImplementationOnce(async (url, init) => {
+      calls.push({ url: String(url), init });
+      return new Response(JSON.stringify({ trace_id: turn.traceId, span_id: turn.spanId, spans: 2 }));
+    });
+    await turn.finish({
+      status: "ERROR", error: "socket closed",
+      children: [{ name: "socket_send", kind: "CHAIN", status: "ERROR", error: "socket closed" }],
+      logs: [{ level: "error", message: "socket closed" }],
+    });
+    expect(bodyOf()).toMatchObject({
+      kind: "WORKFLOW", status: "ERROR", error: "socket closed",
+      children: [{ name: "socket_send", status: "ERROR" }],
+      logs: [{ level: "error", message: "socket closed" }],
+    });
+  });
+
+  it("reports an ingest endpoint that assigns a different trace ID", async () => {
+    const onError = vi.fn();
+    const nl = new Neatlogs({ apiKey: "k", onError });
+    const turn = nl.startTrace({ name: "chat" }, { distributed: true });
+    expect(await turn.finish()).toMatchObject({ ok: false, error: expect.stringContaining("did not preserve") });
+    expect(onError).toHaveBeenCalledOnce();
+  });
+
+  it("reports an ingest endpoint that preserves the trace but changes the parent span", async () => {
+    const nl = new Neatlogs({ apiKey: "k", onError: vi.fn() });
+    const turn = nl.startTrace({ name: "chat" }, { distributed: true });
+    vi.mocked(globalThis.fetch).mockResolvedValueOnce(new Response(JSON.stringify({ trace_id: turn.traceId, spans: 1 })));
+    expect(await turn.finish()).toMatchObject({ ok: false, error: expect.stringContaining("did not preserve") });
   });
 });
 
@@ -180,7 +231,7 @@ describe("Neatlogs browser SDK — resilience", () => {
     globalThis.fetch = vi.fn(async () => {
       throw new Error("network down");
     });
-    const nl = new Neatlogs({ apiKey: "k", onError });
+    const nl = new Neatlogs({ apiKey: "k", onError, retries: 0 });
     const res = await nl.trackAI({ name: "x" });
     expect(res.ok).toBe(false);
     expect(res.error).toMatch(/network down/);
@@ -192,5 +243,59 @@ describe("Neatlogs browser SDK — resilience", () => {
     const res = await nl.trackAI({ name: "x" });
     expect(res).toEqual({ ok: true });
     expect(calls).toHaveLength(0);
+  });
+});
+
+describe("Neatlogs browser SDK — retries", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  function okResponse() {
+    return new Response(JSON.stringify({ trace_id: "abc123", spans: 1 }));
+  }
+
+  it("retries a network failure and then sends the trace", async () => {
+    vi.useFakeTimers();
+    vi.mocked(globalThis.fetch)
+      .mockRejectedValueOnce(new TypeError("Failed to fetch"))
+      .mockResolvedValueOnce(okResponse());
+    const onError = vi.fn();
+    const pending = new Neatlogs({ apiKey: "k", onError }).trackAI({ name: "chat" });
+    await vi.runAllTimersAsync();
+    expect(await pending).toMatchObject({ ok: true, trace_id: "abc123" });
+    expect(globalThis.fetch).toHaveBeenCalledTimes(2);
+    expect(onError).not.toHaveBeenCalled();
+  });
+
+  it("waits for Retry-After before retrying a busy reply", async () => {
+    vi.useFakeTimers();
+    vi.mocked(globalThis.fetch)
+      .mockResolvedValueOnce(new Response("busy", { status: 503, headers: { "Retry-After": "2" } }))
+      .mockResolvedValueOnce(okResponse());
+    const pending = new Neatlogs({ apiKey: "k" }).trackAI({ name: "chat" });
+    await vi.advanceTimersByTimeAsync(1999);
+    expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(await pending).toMatchObject({ ok: true });
+    expect(globalThis.fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not retry a rejected key", async () => {
+    vi.mocked(globalThis.fetch).mockResolvedValueOnce(new Response("bad key", { status: 401 }));
+    const result = await new Neatlogs({ apiKey: "k", onError: vi.fn() }).trackAI({ name: "chat" });
+    expect(result).toMatchObject({ ok: false, error: expect.stringContaining("HTTP 401") });
+    expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it("reports the failure once after the configured retries", async () => {
+    vi.useFakeTimers();
+    vi.mocked(globalThis.fetch).mockRejectedValue(new TypeError("Failed to fetch"));
+    const onError = vi.fn();
+    const pending = new Neatlogs({ apiKey: "k", onError, retries: 2 }).trackAI({ name: "chat" });
+    await vi.runAllTimersAsync();
+    expect(await pending).toMatchObject({ ok: false, error: "Failed to fetch" });
+    expect(globalThis.fetch).toHaveBeenCalledTimes(3);
+    expect(onError).toHaveBeenCalledOnce();
   });
 });

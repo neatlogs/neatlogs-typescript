@@ -120,6 +120,11 @@ export interface NeatlogsOptions {
   endpoint?: string;
   /** Set false to validate calls without sending (default true). */
   enabled?: boolean;
+  /**
+   * Extra send attempts after a network failure or a 408, 429 or 5xx reply,
+   * waiting for Retry-After when the backend sends one (default 3).
+   */
+  retries?: number;
   /** Called on transport errors instead of throwing (default: console.warn). */
   onError?: (err: unknown) => void;
   /**
@@ -142,6 +147,7 @@ export interface NeatlogsOptions {
 export interface TrackResult {
   ok: boolean;
   trace_id?: string;
+  span_id?: string;
   spans?: number;
   error?: string;
 }
@@ -167,11 +173,28 @@ export interface TrackAIInput {
   sessionId?: string;
 }
 
+/** A started trace can also carry the child steps and final status recorded before finish(). */
+export type BrowserTraceInput = TrackAIInput & Pick<NeatlogsSpan, "children" | "status" | "error" | "logs">;
+
+export interface BrowserTrace {
+  finish(final?: Partial<BrowserTraceInput>): Promise<TrackResult>;
+}
+
+export interface DistributedBrowserTrace extends BrowserTrace {
+  readonly traceId: string;
+  readonly spanId: string;
+  /** Send this W3C header on the application request before calling finish(). */
+  readonly traceparent: string;
+}
+
+type BrowserTracePayload = NeatlogsTrace & { trace_id?: string; span_id?: string };
+
 export class Neatlogs {
   private readonly apiKey: string;
   private readonly project?: string;
   private readonly baseUrl: string;
   private readonly enabled: boolean;
+  private readonly retries: number;
   private readonly onError: (err: unknown) => void;
   private readonly endUserId?: string;
   private readonly endUserMetadata?: Record<string, unknown>;
@@ -194,6 +217,7 @@ export class Neatlogs {
     }
     this.baseUrl = origin;
     this.enabled = opts.enabled !== false;
+    this.retries = Math.max(0, Math.floor(opts.retries ?? 3));
     this.endUserId = opts.endUserId;
     this.endUserMetadata = opts.endUserMetadata;
     this.sessionId = opts.sessionId;
@@ -218,16 +242,24 @@ export class Neatlogs {
 
   /**
    * Begin a trace you'll complete later (e.g. streaming). Buffers the partial
-   * input; call `.finish()` with the final output/tokens to send it. Nothing is
-   * sent until `finish()`.
+   * input; call `.finish()` with the final output/tokens to send it. With
+   * `distributed: true`, use the returned traceparent on the backend request.
+   * Nothing is sent to Neatlogs until `finish()`.
    */
-  startTrace(initial: TrackAIInput): {
-    finish: (final?: Partial<TrackAIInput>) => Promise<TrackResult>;
-  } {
+  startTrace(initial: BrowserTraceInput, options: { distributed: true }): DistributedBrowserTrace;
+  startTrace(initial: BrowserTraceInput, options?: { distributed?: boolean }): BrowserTrace;
+  startTrace(initial: BrowserTraceInput, options?: { distributed?: boolean }): BrowserTrace | DistributedBrowserTrace {
     const startedAt = nowIso();
+    let context: Omit<DistributedBrowserTrace, "finish"> | undefined;
+    if (options?.distributed) {
+      const traceId = randomId(16);
+      const spanId = randomId(8);
+      context = { traceId, spanId, traceparent: `00-${traceId}-${spanId}-01` };
+    }
     return {
-      finish: (final?: Partial<TrackAIInput>) => {
-        const merged: TrackAIInput = { ...initial, ...(final ?? {}) };
+      ...context,
+      finish: (final?: Partial<BrowserTraceInput>) => {
+        const merged: BrowserTraceInput = { ...initial, ...(final ?? {}) };
         const { name, kind, ...rest } = merged;
         return this.post({
           name,
@@ -235,6 +267,7 @@ export class Neatlogs {
           start: startedAt,
           end: nowIso(),
           ...rest,
+          ...(context && { trace_id: context.traceId, span_id: context.spanId }),
         });
       },
     };
@@ -275,7 +308,7 @@ export class Neatlogs {
   }
 
   /** POST the trace JSON to the backend's /v1/trace endpoint. */
-  private async post(body: NeatlogsTrace): Promise<TrackResult> {
+  private async post(body: BrowserTracePayload): Promise<TrackResult> {
     const httpKindPath = findHttpKind(body);
     if (httpKindPath) {
       const error = `HTTP spans are not supported (${httpKindPath}). Trace the semantic AI operation instead.`;
@@ -283,6 +316,7 @@ export class Neatlogs {
       return { ok: false, error };
     }
     if (!this.enabled) return { ok: true };
+    const { trace_id: expectedTraceId, span_id: expectedSpanId } = body;
     // Fold identity (end-user + session) onto the root before anything else.
     body = this.applyIdentity(body);
     // Inject the configured project name into the root (required for write keys;
@@ -292,7 +326,7 @@ export class Neatlogs {
         ? { ...body, project: this.project }
         : body;
     try {
-      const res = await fetch(`${this.baseUrl}/v1/trace`, {
+      const send = () => fetch(`${this.baseUrl}/v1/trace`, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -302,6 +336,19 @@ export class Neatlogs {
         // keepalive lets the request survive a page unload (e.g. on navigation).
         keepalive: true,
       });
+      // A lost upload loses the trace's root, so retry network failures and busy replies.
+      let res: Response;
+      for (let attempt = 0; ; attempt += 1) {
+        try {
+          res = await send();
+        } catch (err) {
+          if (attempt >= this.retries) throw err;
+          await sleep(retryDelayMs(attempt, null));
+          continue;
+        }
+        if (!RETRYABLE_STATUS.has(res.status) || attempt >= this.retries) break;
+        await sleep(retryDelayMs(attempt, res.headers.get("Retry-After")));
+      }
       if (!res.ok) {
         const text = await res.text().catch(() => "");
         const result = { ok: false, error: `HTTP ${res.status}${text ? `: ${text}` : ""}` };
@@ -309,7 +356,10 @@ export class Neatlogs {
         return result;
       }
       const data = (await res.json().catch(() => ({}))) as Partial<TrackResult>;
-      return { ok: true, trace_id: data.trace_id, spans: data.spans };
+      if (expectedTraceId && (data.trace_id !== expectedTraceId || data.span_id !== expectedSpanId)) {
+        throw new Error("Ingest did not preserve the browser trace context. Verify that the endpoint supports distributed browser traces.");
+      }
+      return { ok: true, trace_id: data.trace_id, spans: data.spans, ...(data.span_id && { span_id: data.span_id }) };
     } catch (err) {
       // Never throw into the host app over telemetry.
       this.onError(err);
@@ -319,6 +369,25 @@ export class Neatlogs {
 }
 
 // --- helpers (kept local, no imports) -----------------------------------------
+
+const RETRYABLE_STATUS = new Set([408, 429, 500, 502, 503, 504]);
+const MAX_RETRY_DELAY_MS = 10_000;
+
+function retryDelayMs(attempt: number, retryAfter: string | null): number {
+  const seconds = retryAfter === null ? NaN : Number(retryAfter);
+  if (Number.isFinite(seconds) && seconds >= 0) return Math.min(seconds * 1000, MAX_RETRY_DELAY_MS);
+  return Math.min(500 * 2 ** attempt, MAX_RETRY_DELAY_MS);
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function randomId(size: number): string {
+  const bytes = globalThis.crypto.getRandomValues(new Uint8Array(size));
+  if (bytes.every((byte) => byte === 0)) bytes[size - 1] = 1;
+  return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
 
 function safeOrigin(endpoint: string): string | null {
   try {
