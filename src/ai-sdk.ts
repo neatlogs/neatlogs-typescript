@@ -96,6 +96,7 @@ class LazyV7OpenTelemetryIntegration {
   private delegatePromise?: Promise<Record<string, any>>;
   private pendingModelCall?: string;
   private readonly modelCalls = new Map<string, Span>();
+  private readonly toolCalls = new Map<string, Span>();
 
   constructor(
     private readonly tracer: Tracer,
@@ -132,7 +133,7 @@ class LazyV7OpenTelemetryIntegration {
       }));
   }
 
-  /** Remembers each model call's span so the provider request can run inside it. */
+  /** Remembers model and tool spans so provider requests and tool code run inside them. */
   private modelCallTracer(): Tracer {
     return {
       startSpan: (name: string, options?: SpanOptions, context?: Context) => {
@@ -141,6 +142,8 @@ class LazyV7OpenTelemetryIntegration {
           this.modelCalls.set(this.pendingModelCall, span);
           this.pendingModelCall = undefined;
         }
+        const toolCallId = options?.attributes?.['gen_ai.tool.call.id'];
+        if (typeof toolCallId === 'string') this.toolCalls.set(toolCallId, span);
         return span;
       },
       startActiveSpan: ((...args: any[]) =>
@@ -208,10 +211,17 @@ class LazyV7OpenTelemetryIntegration {
     execute: () => PromiseLike<T>;
   } & Record<string, unknown>): Promise<T> {
     const delegate = await this.getDelegate();
-    const fn = delegate.executeTool;
-    return typeof fn === 'function'
-      ? Reflect.apply(fn, delegate, [options])
-      : options.execute();
+    const toolCallId = String(options.toolCallId ?? '');
+    const span = this.toolCalls.get(toolCallId);
+    const execute = span ? () => withNeatlogsSpan(span, () => options.execute()) : options.execute;
+    try {
+      const fn = delegate.executeTool;
+      return await (typeof fn === 'function'
+        ? Reflect.apply(fn, delegate, [{ ...options, execute }])
+        : execute());
+    } finally {
+      this.toolCalls.delete(toolCallId);
+    }
   }
 }
 

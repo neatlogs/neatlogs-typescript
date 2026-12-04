@@ -306,6 +306,27 @@ describe('wrapAISDK', () => {
       .not.toBe(modelSpan);
   });
 
+  it('runs AI SDK v7 tool code inside its tool span', async () => {
+    let options: { tracer: Tracer; enrichSpan: (span: { spanType?: string; callId?: string }) => Record<string, unknown> } | undefined;
+    class CapturingOpenTelemetry {
+      constructor(value: typeof options) {
+        options = value;
+      }
+    }
+    const cfg = createAITelemetry({ openTelemetry: CapturingOpenTelemetry });
+    const integration = cfg.integrations[0] as unknown as {
+      onStart(event: unknown): Promise<void>;
+      executeTool(call: { callId: string; toolCallId: string; execute: () => PromiseLike<unknown> }): Promise<unknown>;
+    };
+    await integration.onStart({});
+    const toolSpan = options!.tracer.startSpan('execute_tool lookup', {
+      attributes: { ...(options!.enrichSpan({ spanType: 'tool', callId: 'call-1' }) as Record<string, string>), 'gen_ai.tool.call.id': 'tool-1' },
+    });
+
+    expect(await integration.executeTool({ callId: 'call-1', toolCallId: 'tool-1', execute: async () => getActiveNeatlogsSpan() }))
+      .toBe(toolSpan);
+  });
+
   it('preserves and merges caller-supplied telemetry metadata', () => {
     const cfg: TelemetrySettings = createAITelemetry({
       functionId: 'creator-search',
