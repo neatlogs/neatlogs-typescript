@@ -231,7 +231,7 @@ describe("Neatlogs browser SDK — resilience", () => {
     globalThis.fetch = vi.fn(async () => {
       throw new Error("network down");
     });
-    const nl = new Neatlogs({ apiKey: "k", onError });
+    const nl = new Neatlogs({ apiKey: "k", onError, retries: 0 });
     const res = await nl.trackAI({ name: "x" });
     expect(res.ok).toBe(false);
     expect(res.error).toMatch(/network down/);
@@ -243,5 +243,59 @@ describe("Neatlogs browser SDK — resilience", () => {
     const res = await nl.trackAI({ name: "x" });
     expect(res).toEqual({ ok: true });
     expect(calls).toHaveLength(0);
+  });
+});
+
+describe("Neatlogs browser SDK — retries", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  function okResponse() {
+    return new Response(JSON.stringify({ trace_id: "abc123", spans: 1 }));
+  }
+
+  it("retries a network failure and then sends the trace", async () => {
+    vi.useFakeTimers();
+    vi.mocked(globalThis.fetch)
+      .mockRejectedValueOnce(new TypeError("Failed to fetch"))
+      .mockResolvedValueOnce(okResponse());
+    const onError = vi.fn();
+    const pending = new Neatlogs({ apiKey: "k", onError }).trackAI({ name: "chat" });
+    await vi.runAllTimersAsync();
+    expect(await pending).toMatchObject({ ok: true, trace_id: "abc123" });
+    expect(globalThis.fetch).toHaveBeenCalledTimes(2);
+    expect(onError).not.toHaveBeenCalled();
+  });
+
+  it("waits for Retry-After before retrying a busy reply", async () => {
+    vi.useFakeTimers();
+    vi.mocked(globalThis.fetch)
+      .mockResolvedValueOnce(new Response("busy", { status: 503, headers: { "Retry-After": "2" } }))
+      .mockResolvedValueOnce(okResponse());
+    const pending = new Neatlogs({ apiKey: "k" }).trackAI({ name: "chat" });
+    await vi.advanceTimersByTimeAsync(1999);
+    expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(await pending).toMatchObject({ ok: true });
+    expect(globalThis.fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not retry a rejected key", async () => {
+    vi.mocked(globalThis.fetch).mockResolvedValueOnce(new Response("bad key", { status: 401 }));
+    const result = await new Neatlogs({ apiKey: "k", onError: vi.fn() }).trackAI({ name: "chat" });
+    expect(result).toMatchObject({ ok: false, error: expect.stringContaining("HTTP 401") });
+    expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it("reports the failure once after the configured retries", async () => {
+    vi.useFakeTimers();
+    vi.mocked(globalThis.fetch).mockRejectedValue(new TypeError("Failed to fetch"));
+    const onError = vi.fn();
+    const pending = new Neatlogs({ apiKey: "k", onError, retries: 2 }).trackAI({ name: "chat" });
+    await vi.runAllTimersAsync();
+    expect(await pending).toMatchObject({ ok: false, error: "Failed to fetch" });
+    expect(globalThis.fetch).toHaveBeenCalledTimes(3);
+    expect(onError).toHaveBeenCalledOnce();
   });
 });

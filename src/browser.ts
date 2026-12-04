@@ -120,6 +120,11 @@ export interface NeatlogsOptions {
   endpoint?: string;
   /** Set false to validate calls without sending (default true). */
   enabled?: boolean;
+  /**
+   * Extra send attempts after a network failure or a 408, 429 or 5xx reply,
+   * waiting for Retry-After when the backend sends one (default 3).
+   */
+  retries?: number;
   /** Called on transport errors instead of throwing (default: console.warn). */
   onError?: (err: unknown) => void;
   /**
@@ -189,6 +194,7 @@ export class Neatlogs {
   private readonly project?: string;
   private readonly baseUrl: string;
   private readonly enabled: boolean;
+  private readonly retries: number;
   private readonly onError: (err: unknown) => void;
   private readonly endUserId?: string;
   private readonly endUserMetadata?: Record<string, unknown>;
@@ -211,6 +217,7 @@ export class Neatlogs {
     }
     this.baseUrl = origin;
     this.enabled = opts.enabled !== false;
+    this.retries = Math.max(0, Math.floor(opts.retries ?? 3));
     this.endUserId = opts.endUserId;
     this.endUserMetadata = opts.endUserMetadata;
     this.sessionId = opts.sessionId;
@@ -319,7 +326,7 @@ export class Neatlogs {
         ? { ...body, project: this.project }
         : body;
     try {
-      const res = await fetch(`${this.baseUrl}/v1/trace`, {
+      const send = () => fetch(`${this.baseUrl}/v1/trace`, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -329,6 +336,19 @@ export class Neatlogs {
         // keepalive lets the request survive a page unload (e.g. on navigation).
         keepalive: true,
       });
+      // A lost upload loses the trace's root, so retry network failures and busy replies.
+      let res: Response;
+      for (let attempt = 0; ; attempt += 1) {
+        try {
+          res = await send();
+        } catch (err) {
+          if (attempt >= this.retries) throw err;
+          await sleep(retryDelayMs(attempt, null));
+          continue;
+        }
+        if (!RETRYABLE_STATUS.has(res.status) || attempt >= this.retries) break;
+        await sleep(retryDelayMs(attempt, res.headers.get("Retry-After")));
+      }
       if (!res.ok) {
         const text = await res.text().catch(() => "");
         const result = { ok: false, error: `HTTP ${res.status}${text ? `: ${text}` : ""}` };
@@ -349,6 +369,19 @@ export class Neatlogs {
 }
 
 // --- helpers (kept local, no imports) -----------------------------------------
+
+const RETRYABLE_STATUS = new Set([408, 429, 500, 502, 503, 504]);
+const MAX_RETRY_DELAY_MS = 10_000;
+
+function retryDelayMs(attempt: number, retryAfter: string | null): number {
+  const seconds = retryAfter === null ? NaN : Number(retryAfter);
+  if (Number.isFinite(seconds) && seconds >= 0) return Math.min(seconds * 1000, MAX_RETRY_DELAY_MS);
+  return Math.min(500 * 2 ** attempt, MAX_RETRY_DELAY_MS);
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
 
 function randomId(size: number): string {
   const bytes = globalThis.crypto.getRandomValues(new Uint8Array(size));
