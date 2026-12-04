@@ -40,7 +40,18 @@ export interface CreateAITelemetryOptions {
    * Laminar). Native AI SDK spans are mirrored to both isolated pipelines.
    */
   tracer?: Tracer;
+  /**
+   * The `OpenTelemetry` integration class from `@ai-sdk/otel` (AI SDK v7). Pass it in
+   * bundled runtimes such as Cloudflare Workers, where the SDK cannot load the
+   * optional peer at runtime: `import { OpenTelemetry } from '@ai-sdk/otel'`.
+   */
+  openTelemetry?: AISDKOpenTelemetry;
 }
+
+type AISDKOpenTelemetry = new (options: {
+  tracer: Tracer;
+  enrichSpan: (span: { spanType?: string; callId?: string }) => Record<string, AttributeValue>;
+}) => unknown;
 
 export interface AITelemetryConfig {
   isEnabled: true;
@@ -62,6 +73,16 @@ interface V7TelemetryIntegration {
 }
 
 const NEATLOGS_V7_INTEGRATION = Symbol('neatlogs.ai-sdk.v7-integration');
+
+/** Span kinds for the `spanType` values `@ai-sdk/otel` passes to `enrichSpan`. */
+const V7_SPAN_KINDS: Record<string, string> = {
+  operation: 'CHAIN',
+  step: 'CHAIN',
+  languageModel: 'LLM',
+  tool: 'TOOL',
+  embedding: 'EMBEDDING',
+  reranking: 'RERANKER',
+};
 const AI_SDK_OTEL_MODULE = '@ai-sdk/otel';
 
 /**
@@ -73,21 +94,34 @@ const AI_SDK_OTEL_MODULE = '@ai-sdk/otel';
 class LazyV7OpenTelemetryIntegration {
   readonly [NEATLOGS_V7_INTEGRATION] = true;
   private delegatePromise?: Promise<Record<string, any>>;
+  private pendingModelCall?: string;
+  private readonly modelCalls = new Map<string, Span>();
+  private readonly toolCalls = new Map<string, Span>();
 
   constructor(
     private readonly tracer: Tracer,
     private readonly metadata: Record<string, AttributeValue>,
+    private readonly openTelemetry?: AISDKOpenTelemetry,
   ) {}
 
   private getDelegate(): Promise<Record<string, any>> {
     // Keep the v7-only adapter out of TypeScript's eager module resolution.
     // npm skips this optional dependency on Node 18/20 because AI SDK v7 and
     // @ai-sdk/otel require Node 22; v6 consumers must still be able to build.
-    return (this.delegatePromise ??= import(AI_SDK_OTEL_MODULE)
+    const integration = this.openTelemetry
+      ? Promise.resolve({ OpenTelemetry: this.openTelemetry })
+      : import(AI_SDK_OTEL_MODULE) as Promise<{ OpenTelemetry: AISDKOpenTelemetry }>;
+    return (this.delegatePromise ??= integration
       .then(({ OpenTelemetry }) =>
         new OpenTelemetry({
-          tracer: this.tracer,
-          enrichSpan: () => this.metadata,
+          tracer: this.modelCallTracer(),
+          enrichSpan: ({ spanType, callId } = {}) => {
+            // Classify by the integration's own span type: the outer operation span
+            // carries summed usage and must not count as another model call.
+            if (spanType === 'languageModel' && callId) this.pendingModelCall = callId;
+            const kind = spanType ? V7_SPAN_KINDS[spanType] : undefined;
+            return kind ? { ...this.metadata, 'openinference.span.kind': kind } : this.metadata;
+          },
         }) as unknown as Record<string, any>,
       )
       .catch((error: unknown) => {
@@ -97,6 +131,24 @@ class LazyV7OpenTelemetryIntegration {
             detail,
         );
       }));
+  }
+
+  /** Remembers model and tool spans so provider requests and tool code run inside them. */
+  private modelCallTracer(): Tracer {
+    return {
+      startSpan: (name: string, options?: SpanOptions, context?: Context) => {
+        const span = this.tracer.startSpan(name, options, context);
+        if (this.pendingModelCall) {
+          this.modelCalls.set(this.pendingModelCall, span);
+          this.pendingModelCall = undefined;
+        }
+        const toolCallId = options?.attributes?.['gen_ai.tool.call.id'];
+        if (typeof toolCallId === 'string') this.toolCalls.set(toolCallId, span);
+        return span;
+      },
+      startActiveSpan: ((...args: any[]) =>
+        (this.tracer.startActiveSpan as (...inner: any[]) => any)(...args)) as Tracer['startActiveSpan'],
+    };
   }
 
   private async notify(method: string, event: unknown): Promise<void> {
@@ -141,20 +193,35 @@ class LazyV7OpenTelemetryIntegration {
     execute: () => PromiseLike<T>;
   } & Record<string, unknown>): Promise<T> {
     const delegate = await this.getDelegate();
-    const fn = delegate.executeLanguageModelCall;
-    return typeof fn === 'function'
-      ? Reflect.apply(fn, delegate, [options])
-      : options.execute();
+    const callId = String(options.callId ?? '');
+    const span = this.modelCalls.get(callId);
+    // Outbound HTTP made by the provider (a gateway or pricing proxy) continues the model call's span.
+    const execute = span ? () => withNeatlogsSpan(span, () => options.execute()) : options.execute;
+    try {
+      const fn = delegate.executeLanguageModelCall;
+      return await (typeof fn === 'function'
+        ? Reflect.apply(fn, delegate, [{ ...options, execute }])
+        : execute());
+    } finally {
+      this.modelCalls.delete(callId);
+    }
   }
 
   async executeTool<T>(options: {
     execute: () => PromiseLike<T>;
   } & Record<string, unknown>): Promise<T> {
     const delegate = await this.getDelegate();
-    const fn = delegate.executeTool;
-    return typeof fn === 'function'
-      ? Reflect.apply(fn, delegate, [options])
-      : options.execute();
+    const toolCallId = String(options.toolCallId ?? '');
+    const span = this.toolCalls.get(toolCallId);
+    const execute = span ? () => withNeatlogsSpan(span, () => options.execute()) : options.execute;
+    try {
+      const fn = delegate.executeTool;
+      return await (typeof fn === 'function'
+        ? Reflect.apply(fn, delegate, [{ ...options, execute }])
+        : execute());
+    } finally {
+      this.toolCalls.delete(toolCallId);
+    }
   }
 }
 
@@ -183,7 +250,7 @@ export function createAITelemetry(
     // The marker is an implementation detail used only when Neatlogs owns the
     // telemetry stream. Do not leak it into caller-owned providers.
     metadata,
-    integrations: [new LazyV7OpenTelemetryIntegration(tracer, metadata)],
+    integrations: [new LazyV7OpenTelemetryIntegration(tracer, metadata, opts.openTelemetry)],
   };
 }
 

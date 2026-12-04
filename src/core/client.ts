@@ -47,6 +47,7 @@ import type { MaskFunction } from "../types.js";
 import { __version__ } from "../version.js";
 import { DEFAULT_INGEST_ENDPOINT, exportQueueCapacity } from "../constants.js";
 import { runByDeadline } from "./deadline.js";
+import { useCompatibleProtobufWriter } from "./protobuf-runtime.js";
 import {
   DisabledUploadAuthority,
   resolveUploadAuthority,
@@ -136,6 +137,7 @@ export class Client {
   private readonly diagnostics = new DeliveryDiagnostics();
 
   constructor(options: ClientOptions) {
+    useCompatibleProtobufWriter();
     const apiKey = (options.apiKey ?? "").trim();
     const workflowName = (options.workflowName ?? "").trim();
     const disableExport = options.disableExport ?? false;

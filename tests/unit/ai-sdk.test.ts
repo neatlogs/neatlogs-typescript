@@ -11,6 +11,7 @@ import {
   type AITelemetryConfig,
 } from '../../src/ai-sdk.js';
 import type { TraceOptions } from '../../src/types.js';
+import { getActiveNeatlogsSpan } from '../../src/core/provider.js';
 
 
 // @ai-sdk/otel is an optional dependency with engines >=22, so npm ci silently
@@ -236,6 +237,94 @@ describe('wrapAISDK', () => {
       'gen_ai.response.finish_reasons': ['stop'],
     });
     expect(caller.attributes.sessionId).toBe('session-v7');
+  });
+
+  it('uses a supplied AI SDK v7 OpenTelemetry class instead of loading the optional peer', async () => {
+    const received: Array<{ method: string; event: unknown }> = [];
+    let options: { tracer: Tracer; enrichSpan: (span?: { spanType?: string }) => Record<string, unknown> } | undefined;
+    class SuppliedOpenTelemetry {
+      constructor(value: typeof options) {
+        options = value;
+      }
+      onStart(event: unknown) {
+        received.push({ method: 'onStart', event });
+      }
+      executeLanguageModelCall(call: { execute: () => PromiseLike<string> }) {
+        received.push({ method: 'executeLanguageModelCall', event: undefined });
+        return call.execute();
+      }
+    }
+    const cfg = createAITelemetry({ functionId: 'bundled-runtime', openTelemetry: SuppliedOpenTelemetry });
+    const integration = cfg.integrations[0] as unknown as {
+      onStart(event: unknown): Promise<void>;
+      executeLanguageModelCall(call: { execute: () => PromiseLike<string> }): Promise<string>;
+    };
+
+    await integration.onStart({ functionId: 'bundled-runtime' });
+    expect(await integration.executeLanguageModelCall({ execute: async () => 'model output' })).toBe('model output');
+    expect(typeof options?.tracer.startSpan).toBe('function');
+    expect(options?.enrichSpan()).toMatchObject({ neatlogsWrapped: true });
+    expect(received.map((entry) => entry.method)).toEqual(['onStart', 'executeLanguageModelCall']);
+  });
+
+  it('classifies AI SDK v7 spans by type so the operation span is not another model call', async () => {
+    let options: { tracer: Tracer; enrichSpan: (span: { spanType?: string; callId?: string }) => Record<string, unknown> } | undefined;
+    class CapturingOpenTelemetry {
+      constructor(value: typeof options) {
+        options = value;
+      }
+    }
+    const cfg = createAITelemetry({ openTelemetry: CapturingOpenTelemetry });
+    await (cfg.integrations[0] as unknown as { onStart(event: unknown): Promise<void> }).onStart({});
+
+    expect(options?.enrichSpan({ spanType: 'operation' })['openinference.span.kind']).toBe('CHAIN');
+    expect(options?.enrichSpan({ spanType: 'step' })['openinference.span.kind']).toBe('CHAIN');
+    expect(options?.enrichSpan({ spanType: 'languageModel', callId: 'call-1' })['openinference.span.kind']).toBe('LLM');
+    expect(options?.enrichSpan({ spanType: 'tool' })['openinference.span.kind']).toBe('TOOL');
+    expect(options?.enrichSpan({ spanType: 'operation' }).neatlogsWrapped).toBe(true);
+  });
+
+  it('runs the provider request inside the AI SDK v7 model call span', async () => {
+    let options: { tracer: Tracer; enrichSpan: (span: { spanType?: string; callId?: string }) => Record<string, unknown> } | undefined;
+    class CapturingOpenTelemetry {
+      constructor(value: typeof options) {
+        options = value;
+      }
+    }
+    const cfg = createAITelemetry({ openTelemetry: CapturingOpenTelemetry });
+    const integration = cfg.integrations[0] as unknown as {
+      onStart(event: unknown): Promise<void>;
+      executeLanguageModelCall(call: { callId: string; execute: () => PromiseLike<unknown> }): Promise<unknown>;
+    };
+    await integration.onStart({});
+    const attributes = options!.enrichSpan({ spanType: 'languageModel', callId: 'call-1' });
+    const modelSpan = options!.tracer.startSpan('chat test-model', { attributes: attributes as Record<string, string> });
+
+    const active = await integration.executeLanguageModelCall({ callId: 'call-1', execute: async () => getActiveNeatlogsSpan() });
+    expect(active).toBe(modelSpan);
+    expect(await integration.executeLanguageModelCall({ callId: 'call-1', execute: async () => getActiveNeatlogsSpan() }))
+      .not.toBe(modelSpan);
+  });
+
+  it('runs AI SDK v7 tool code inside its tool span', async () => {
+    let options: { tracer: Tracer; enrichSpan: (span: { spanType?: string; callId?: string }) => Record<string, unknown> } | undefined;
+    class CapturingOpenTelemetry {
+      constructor(value: typeof options) {
+        options = value;
+      }
+    }
+    const cfg = createAITelemetry({ openTelemetry: CapturingOpenTelemetry });
+    const integration = cfg.integrations[0] as unknown as {
+      onStart(event: unknown): Promise<void>;
+      executeTool(call: { callId: string; toolCallId: string; execute: () => PromiseLike<unknown> }): Promise<unknown>;
+    };
+    await integration.onStart({});
+    const toolSpan = options!.tracer.startSpan('execute_tool lookup', {
+      attributes: { ...(options!.enrichSpan({ spanType: 'tool', callId: 'call-1' }) as Record<string, string>), 'gen_ai.tool.call.id': 'tool-1' },
+    });
+
+    expect(await integration.executeTool({ callId: 'call-1', toolCallId: 'tool-1', execute: async () => getActiveNeatlogsSpan() }))
+      .toBe(toolSpan);
   });
 
   it('preserves and merges caller-supplied telemetry metadata', () => {
