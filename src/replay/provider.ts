@@ -119,10 +119,13 @@ export function cachedModelSpan(span: Span): Span {
   return facade;
 }
 
+const GOOGLE_GENAI_MODULE = '@google/genai';
+
 export async function restoreGoogleResponse(saved: unknown): Promise<unknown> {
   const parsed = googleResponse.parse(saved);
   // Use the installed SDK's getters for text, functionCalls and structured results.
-  const { GenerateContentResponse } = await import('@google/genai');
+  // A non-literal specifier keeps bundlers such as Wrangler from requiring this optional peer.
+  const { GenerateContentResponse } = await import(GOOGLE_GENAI_MODULE) as typeof import('@google/genai');
   const response = new GenerateContentResponse();
   for (const [key, value] of Object.entries(parsed)) {
     if (['__proto__', 'prototype', 'constructor'].includes(key)) throw new Error('Invalid saved model response.');
