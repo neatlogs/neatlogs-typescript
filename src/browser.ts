@@ -142,6 +142,7 @@ export interface NeatlogsOptions {
 export interface TrackResult {
   ok: boolean;
   trace_id?: string;
+  span_id?: string;
   spans?: number;
   error?: string;
 }
@@ -166,6 +167,19 @@ export interface TrackAIInput {
   /** SESSION this trace belongs to (overrides the client default). */
   sessionId?: string;
 }
+
+export interface BrowserTrace {
+  finish(final?: Partial<TrackAIInput>): Promise<TrackResult>;
+}
+
+export interface DistributedBrowserTrace extends BrowserTrace {
+  readonly traceId: string;
+  readonly spanId: string;
+  /** Send this W3C header on the application request before calling finish(). */
+  readonly traceparent: string;
+}
+
+type BrowserTracePayload = NeatlogsTrace & { trace_id?: string; span_id?: string };
 
 export class Neatlogs {
   private readonly apiKey: string;
@@ -218,14 +232,22 @@ export class Neatlogs {
 
   /**
    * Begin a trace you'll complete later (e.g. streaming). Buffers the partial
-   * input; call `.finish()` with the final output/tokens to send it. Nothing is
-   * sent until `finish()`.
+   * input; call `.finish()` with the final output/tokens to send it. With
+   * `distributed: true`, use the returned traceparent on the backend request.
+   * Nothing is sent to Neatlogs until `finish()`.
    */
-  startTrace(initial: TrackAIInput): {
-    finish: (final?: Partial<TrackAIInput>) => Promise<TrackResult>;
-  } {
+  startTrace(initial: TrackAIInput, options: { distributed: true }): DistributedBrowserTrace;
+  startTrace(initial: TrackAIInput, options?: { distributed?: boolean }): BrowserTrace;
+  startTrace(initial: TrackAIInput, options?: { distributed?: boolean }): BrowserTrace | DistributedBrowserTrace {
     const startedAt = nowIso();
+    let context: Omit<DistributedBrowserTrace, "finish"> | undefined;
+    if (options?.distributed) {
+      const traceId = randomId(16);
+      const spanId = randomId(8);
+      context = { traceId, spanId, traceparent: `00-${traceId}-${spanId}-01` };
+    }
     return {
+      ...context,
       finish: (final?: Partial<TrackAIInput>) => {
         const merged: TrackAIInput = { ...initial, ...(final ?? {}) };
         const { name, kind, ...rest } = merged;
@@ -235,6 +257,7 @@ export class Neatlogs {
           start: startedAt,
           end: nowIso(),
           ...rest,
+          ...(context && { trace_id: context.traceId, span_id: context.spanId }),
         });
       },
     };
@@ -275,7 +298,7 @@ export class Neatlogs {
   }
 
   /** POST the trace JSON to the backend's /v1/trace endpoint. */
-  private async post(body: NeatlogsTrace): Promise<TrackResult> {
+  private async post(body: BrowserTracePayload): Promise<TrackResult> {
     const httpKindPath = findHttpKind(body);
     if (httpKindPath) {
       const error = `HTTP spans are not supported (${httpKindPath}). Trace the semantic AI operation instead.`;
@@ -283,6 +306,7 @@ export class Neatlogs {
       return { ok: false, error };
     }
     if (!this.enabled) return { ok: true };
+    const { trace_id: expectedTraceId, span_id: expectedSpanId } = body;
     // Fold identity (end-user + session) onto the root before anything else.
     body = this.applyIdentity(body);
     // Inject the configured project name into the root (required for write keys;
@@ -309,7 +333,10 @@ export class Neatlogs {
         return result;
       }
       const data = (await res.json().catch(() => ({}))) as Partial<TrackResult>;
-      return { ok: true, trace_id: data.trace_id, spans: data.spans };
+      if (expectedTraceId && (data.trace_id !== expectedTraceId || data.span_id !== expectedSpanId)) {
+        throw new Error("Ingest did not preserve the browser trace context. Verify that the endpoint supports distributed browser traces.");
+      }
+      return { ok: true, trace_id: data.trace_id, spans: data.spans, ...(data.span_id && { span_id: data.span_id }) };
     } catch (err) {
       // Never throw into the host app over telemetry.
       this.onError(err);
@@ -319,6 +346,12 @@ export class Neatlogs {
 }
 
 // --- helpers (kept local, no imports) -----------------------------------------
+
+function randomId(size: number): string {
+  const bytes = globalThis.crypto.getRandomValues(new Uint8Array(size));
+  if (bytes.every((byte) => byte === 0)) bytes[size - 1] = 1;
+  return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
 
 function safeOrigin(endpoint: string): string | null {
   try {
