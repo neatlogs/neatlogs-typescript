@@ -189,6 +189,25 @@ describe("Neatlogs browser SDK — startTrace/finish (streaming)", () => {
     expect(bodyOf()).toMatchObject({ trace_id: turn.traceId, span_id: turn.spanId, output: "converted" });
   });
 
+  it("sends the child steps and failure recorded before finish", async () => {
+    const nl = new Neatlogs({ apiKey: "k" });
+    const turn = nl.startTrace({ name: "chat", kind: "WORKFLOW", input: "q" }, { distributed: true });
+    vi.mocked(globalThis.fetch).mockImplementationOnce(async (url, init) => {
+      calls.push({ url: String(url), init });
+      return new Response(JSON.stringify({ trace_id: turn.traceId, span_id: turn.spanId, spans: 2 }));
+    });
+    await turn.finish({
+      status: "ERROR", error: "socket closed",
+      children: [{ name: "socket_send", kind: "CHAIN", status: "ERROR", error: "socket closed" }],
+      logs: [{ level: "error", message: "socket closed" }],
+    });
+    expect(bodyOf()).toMatchObject({
+      kind: "WORKFLOW", status: "ERROR", error: "socket closed",
+      children: [{ name: "socket_send", status: "ERROR" }],
+      logs: [{ level: "error", message: "socket closed" }],
+    });
+  });
+
   it("reports an ingest endpoint that assigns a different trace ID", async () => {
     const onError = vi.fn();
     const nl = new Neatlogs({ apiKey: "k", onError });

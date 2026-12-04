@@ -168,8 +168,11 @@ export interface TrackAIInput {
   sessionId?: string;
 }
 
+/** A started trace can also carry the child steps and final status recorded before finish(). */
+export type BrowserTraceInput = TrackAIInput & Pick<NeatlogsSpan, "children" | "status" | "error" | "logs">;
+
 export interface BrowserTrace {
-  finish(final?: Partial<TrackAIInput>): Promise<TrackResult>;
+  finish(final?: Partial<BrowserTraceInput>): Promise<TrackResult>;
 }
 
 export interface DistributedBrowserTrace extends BrowserTrace {
@@ -236,9 +239,9 @@ export class Neatlogs {
    * `distributed: true`, use the returned traceparent on the backend request.
    * Nothing is sent to Neatlogs until `finish()`.
    */
-  startTrace(initial: TrackAIInput, options: { distributed: true }): DistributedBrowserTrace;
-  startTrace(initial: TrackAIInput, options?: { distributed?: boolean }): BrowserTrace;
-  startTrace(initial: TrackAIInput, options?: { distributed?: boolean }): BrowserTrace | DistributedBrowserTrace {
+  startTrace(initial: BrowserTraceInput, options: { distributed: true }): DistributedBrowserTrace;
+  startTrace(initial: BrowserTraceInput, options?: { distributed?: boolean }): BrowserTrace;
+  startTrace(initial: BrowserTraceInput, options?: { distributed?: boolean }): BrowserTrace | DistributedBrowserTrace {
     const startedAt = nowIso();
     let context: Omit<DistributedBrowserTrace, "finish"> | undefined;
     if (options?.distributed) {
@@ -248,8 +251,8 @@ export class Neatlogs {
     }
     return {
       ...context,
-      finish: (final?: Partial<TrackAIInput>) => {
-        const merged: TrackAIInput = { ...initial, ...(final ?? {}) };
+      finish: (final?: Partial<BrowserTraceInput>) => {
+        const merged: BrowserTraceInput = { ...initial, ...(final ?? {}) };
         const { name, kind, ...rest } = merged;
         return this.post({
           name,
