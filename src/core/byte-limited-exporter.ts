@@ -20,7 +20,8 @@ const logger = getLogger();
 
 type ExportAction =
   | { type: "batch"; spans: ReadableSpan[] }
-  | { type: "overflow"; span: ReadableSpan };
+  | { type: "overflow"; span: ReadableSpan }
+  | { type: "encode_failed" };
 
 /** Split batches by encoded size and route a single oversized span by claim-check. */
 export class ByteLimitedSpanExporter implements SpanExporter {
@@ -81,7 +82,22 @@ export class ByteLimitedSpanExporter implements SpanExporter {
     for (const span of spans) {
       // Classify one span at a time. Do not retain every oversized encoded
       // request in the action list: a full batch may contain many large spans.
-      const spanBytes = ByteLimitedSpanExporter.encodedUpperBound(span);
+      let spanBytes: number | undefined;
+      try {
+        const measured = ByteLimitedSpanExporter.encodedUpperBound(span);
+        if (Number.isFinite(measured) && measured !== Number.MAX_SAFE_INTEGER) {
+          spanBytes = measured;
+        }
+      } catch {
+        spanBytes = undefined;
+      }
+      if (spanBytes === undefined) {
+        if (current.length > 0) actions.push({ type: "batch", spans: current });
+        current = [];
+        currentBytes = 0;
+        actions.push({ type: "encode_failed" });
+        continue;
+      }
       if (spanBytes > this.maxExportBytes) {
         if (current.length > 0) actions.push({ type: "batch", spans: current });
         current = [];
@@ -109,8 +125,14 @@ export class ByteLimitedSpanExporter implements SpanExporter {
     deadlineUnixMs: number,
   ): Promise<ExportResult> {
     let overflowFailed = false;
+    let encodeFailed = false;
     for (let index = 0; index < actions.length; index += 1) {
       const action = actions[index];
+      if (action.type === "encode_failed") {
+        this.recordOverflowFailure("prepare", "encode_failed");
+        encodeFailed = true;
+        continue;
+      }
       if (action.type === "overflow") {
         const success = await this.exportOverflow(action.span, deadlineUnixMs);
         if (!success) overflowFailed = true;
@@ -130,12 +152,17 @@ export class ByteLimitedSpanExporter implements SpanExporter {
         return result;
       }
     }
-    return {
-      code: overflowFailed ? ExportResultCode.FAILED : ExportResultCode.SUCCESS,
-      ...(overflowFailed
-        ? { error: new Error("one or more oversized spans failed authenticated upload") }
-        : {}),
-    };
+    if (overflowFailed || encodeFailed) {
+      return {
+        code: ExportResultCode.FAILED,
+        error: new Error(
+          overflowFailed
+            ? "one or more oversized spans failed authenticated upload"
+            : "one or more spans failed OTLP protobuf encoding",
+        ),
+      };
+    }
+    return { code: ExportResultCode.SUCCESS };
   }
 
   private async exportOverflow(
@@ -161,7 +188,13 @@ export class ByteLimitedSpanExporter implements SpanExporter {
       );
       return false;
     }
-    const content = ByteLimitedSpanExporter.encoded(span);
+    let content: Uint8Array;
+    try {
+      content = ByteLimitedSpanExporter.encoded(span);
+    } catch {
+      this.recordOverflowFailure("prepare", "encode_failed");
+      return false;
+    }
     if (deadlineUnixMs <= Date.now()) {
       this.recordOverflowFailure("prepare", "overflow_export_deadline_exceeded");
       return false;

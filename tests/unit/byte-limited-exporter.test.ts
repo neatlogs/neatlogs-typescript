@@ -3,7 +3,10 @@ import { ExportResultCode, type ExportResult } from '@opentelemetry/core';
 import { BasicTracerProvider, SimpleSpanProcessor } from '@opentelemetry/sdk-trace-base';
 import type { ReadableSpan, SpanExporter } from '@opentelemetry/sdk-trace-base';
 import { describe, expect, it, vi } from 'vitest';
-import { ByteLimitedSpanExporter } from '../../src/core/byte-limited-exporter.js';
+import {
+  ByteLimitedSpanExporter,
+  DEFAULT_MAX_EXPORT_BYTES,
+} from '../../src/core/byte-limited-exporter.js';
 import { DeliveryDiagnostics } from '../../src/core/delivery-diagnostics.js';
 import type {
   UploadAuthority,
@@ -21,14 +24,18 @@ class RecordingExporter implements SpanExporter {
   async shutdown(): Promise<void> {}
 }
 
-async function finishedSpans(count = 3, payloadSize = 2048): Promise<ReadableSpan[]> {
+async function finishedSpans(
+  count = 3,
+  payloadSize = 2048,
+  fillChar = 'x',
+): Promise<ReadableSpan[]> {
   const sink = new RecordingExporter();
   const provider = new BasicTracerProvider();
   provider.addSpanProcessor(new SimpleSpanProcessor(sink));
   const tracer = provider.getTracer('byte-test');
   for (let index = 0; index < count; index += 1) {
     const span = tracer.startSpan(`span-${index}`, undefined, ROOT_CONTEXT);
-    span.setAttribute('neatlogs.llm.input', 'x'.repeat(payloadSize));
+    span.setAttribute('neatlogs.llm.input', fillChar.repeat(payloadSize));
     span.end();
   }
   await provider.forceFlush();
@@ -40,14 +47,151 @@ function runExport(exporter: SpanExporter, spans: ReadableSpan[]): Promise<Expor
 }
 
 describe('ByteLimitedSpanExporter', () => {
-  it('splits using encoded protobuf upper bounds', async () => {
-    const spans = await finishedSpans();
-    const oneSpanBytes = ByteLimitedSpanExporter.encodedUpperBound(spans[0]);
+  it('defaults maxExportBytes to 4 MiB and validates constructor bounds', () => {
+    expect(DEFAULT_MAX_EXPORT_BYTES).toBe(4 * 1024 * 1024);
     const sink = new RecordingExporter();
-    const exporter = new ByteLimitedSpanExporter(sink, oneSpanBytes * 2);
+    expect(() => new ByteLimitedSpanExporter(sink)).not.toThrow();
+
+    for (const invalid of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(() => new ByteLimitedSpanExporter(sink, invalid)).toThrow(RangeError);
+    }
+    for (const invalidDeadline of [0, -10, Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(
+        () => new ByteLimitedSpanExporter(sink, 1024, undefined, undefined, invalidDeadline),
+      ).toThrow(RangeError);
+    }
+  });
+
+  it('returns SUCCESS without calling inner export for an empty span list', async () => {
+    const sink = new RecordingExporter();
+    const exporter = new ByteLimitedSpanExporter(sink, 1024);
+
+    expect((await runExport(exporter, [])).code).toBe(ExportResultCode.SUCCESS);
+    expect(sink.batches).toEqual([]);
+  });
+
+  it('passes a small multi-span batch through in a single inner export call', async () => {
+    const spans = await finishedSpans(3, 64);
+    const totalBytes = spans.reduce(
+      (sum, span) => sum + ByteLimitedSpanExporter.encodedUpperBound(span),
+      0,
+    );
+    const sink = new RecordingExporter();
+    const exporter = new ByteLimitedSpanExporter(sink, totalBytes);
 
     expect((await runExport(exporter, spans)).code).toBe(ExportResultCode.SUCCESS);
-    expect(sink.batches.map((batch) => batch.length)).toEqual([2, 1]);
+    expect(sink.batches).toHaveLength(1);
+    expect(sink.batches[0].map((span) => span.name)).toEqual([
+      'span-0',
+      'span-1',
+      'span-2',
+    ]);
+  });
+
+  it('splits using encoded protobuf upper bounds in order with zero dropped spans', async () => {
+    const spans = await finishedSpans(4, 2048);
+    const oneSpanBytes = ByteLimitedSpanExporter.encodedUpperBound(spans[0]);
+    const budget = oneSpanBytes * 2;
+    const sink = new RecordingExporter();
+    const exporter = new ByteLimitedSpanExporter(sink, budget);
+
+    expect((await runExport(exporter, spans)).code).toBe(ExportResultCode.SUCCESS);
+    expect(sink.batches.map((batch) => batch.map((span) => span.name))).toEqual([
+      ['span-0', 'span-1'],
+      ['span-2', 'span-3'],
+    ]);
+    for (const batch of sink.batches) {
+      const batchBound = batch.reduce(
+        (sum, span) => sum + ByteLimitedSpanExporter.encodedUpperBound(span),
+        0,
+      );
+      expect(batchBound).toBeLessThanOrEqual(budget);
+    }
+  });
+
+  it('measures multibyte UTF-8 strings by encoded byte length rather than character count', async () => {
+    // 3-byte UTF-8 CJK characters: 400 UTF-16 code units = 1200 UTF-8 bytes per span.
+    const asciiSpans = await finishedSpans(2, 400, 'a');
+    const multibyteSpans = await finishedSpans(2, 400, '中');
+    const asciiSpanBytes = ByteLimitedSpanExporter.encodedUpperBound(asciiSpans[0]);
+    const multibyteSpanBytes = ByteLimitedSpanExporter.encodedUpperBound(multibyteSpans[0]);
+
+    expect(multibyteSpanBytes).toBeGreaterThan(asciiSpanBytes + 700);
+
+    // Budget fits both ASCII spans in one batch, but forces the 2 multibyte spans to split.
+    const budget = multibyteSpanBytes;
+    expect(asciiSpanBytes * 2).toBeLessThanOrEqual(budget);
+    expect(multibyteSpanBytes * 2).toBeGreaterThan(budget);
+
+    const asciiSink = new RecordingExporter();
+    expect(
+      (await runExport(new ByteLimitedSpanExporter(asciiSink, budget), asciiSpans)).code,
+    ).toBe(ExportResultCode.SUCCESS);
+    expect(asciiSink.batches).toHaveLength(1);
+
+    const multibyteSink = new RecordingExporter();
+    expect(
+      (await runExport(new ByteLimitedSpanExporter(multibyteSink, budget), multibyteSpans)).code,
+    ).toBe(ExportResultCode.SUCCESS);
+    expect(multibyteSink.batches.map((batch) => batch.map((span) => span.name))).toEqual([
+      ['span-0'],
+      ['span-1'],
+    ]);
+  });
+
+  it('rejects a single oversized span while still exporting sibling normal spans in order', async () => {
+    const [before] = await finishedSpans(1, 64);
+    const [oversized] = await finishedSpans(1, 16_384);
+    const [after] = await finishedSpans(1, 64);
+    const budget = ByteLimitedSpanExporter.encodedUpperBound(before) * 2;
+    const sink = new RecordingExporter();
+    const diagnostics = new DeliveryDiagnostics();
+    const exporter = new ByteLimitedSpanExporter(sink, budget, diagnostics);
+
+    const result = await runExport(exporter, [before, oversized, after]);
+
+    expect(result.code).toBe(ExportResultCode.FAILED);
+    expect(sink.batches.map((batch) => batch.length)).toEqual([1, 1]);
+    expect(sink.batches.flat()).toEqual([before, after]);
+    expect(diagnostics.snapshot()).toMatchObject({
+      spanOverflowUnavailable: 1,
+      spanOverflowFailures: 1,
+      spanExportFailures: 1,
+    });
+  });
+
+  it('forwards forceFlush and shutdown cleanly to the inner exporter', async () => {
+    const forceFlush = vi.fn().mockResolvedValue(undefined);
+    const shutdown = vi.fn().mockResolvedValue(undefined);
+    const delegate: SpanExporter = {
+      export(_spans, callback) {
+        callback({ code: ExportResultCode.SUCCESS });
+      },
+      forceFlush,
+      shutdown,
+    };
+    const exporter = new ByteLimitedSpanExporter(delegate, 4096);
+
+    await exporter.forceFlush();
+    await exporter.shutdown();
+
+    expect(forceFlush).toHaveBeenCalledTimes(1);
+    expect(shutdown).toHaveBeenCalledTimes(1);
+
+    // Inner exporter without optional forceFlush resolves cleanly.
+    const minimalShutdown = vi.fn().mockResolvedValue(undefined);
+    const minimalExporter = new ByteLimitedSpanExporter(
+      {
+        export(_spans, callback) {
+          callback({ code: ExportResultCode.SUCCESS });
+        },
+        shutdown: minimalShutdown,
+      },
+      4096,
+    );
+    await expect(minimalExporter.forceFlush()).resolves.toBeUndefined();
+    await minimalExporter.shutdown();
+    expect(minimalShutdown).toHaveBeenCalledTimes(1);
   });
 
   it('rejects one oversized span when upload authority is disabled', async () => {
