@@ -12,7 +12,7 @@ import {
   type DoctorV2Check,
   type DoctorV2Result,
 } from './doctor-v2.js';
-import { flush, init, shutdown } from './init.js';
+import { flush, init, resolveIngestBaseUrl, shutdown } from './init.js';
 import { TELEMETRY_SCHEMA_VERSION } from './schema-v2.js';
 import { __version__ } from './version.js';
 
@@ -907,6 +907,7 @@ export async function runDoctorCli(
     if (!['http:', 'https:'].includes(endpoint.protocol) || endpoint.username || endpoint.password) {
       throw new Error('Invalid endpoint');
     }
+    resolveIngestBaseUrl(endpoint.href);
   } catch {
     const local = await localResult({ ...io.env, NEATLOGS_API_KEY: undefined });
     const checks = [...local.checks, {
