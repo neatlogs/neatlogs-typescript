@@ -17,9 +17,16 @@ import {
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ByteLimitedSpanExporter } from '../../src/core/byte-limited-exporter.js';
 import { DeliveryDiagnostics } from '../../src/core/delivery-diagnostics.js';
-import type { UploadAuthority } from '../../src/core/upload-authority.js';
+import {
+  HttpUploadAuthority,
+  type UploadAuthority,
+} from '../../src/core/upload-authority.js';
 
-async function finishedSpans(count: number, payloadSize: number): Promise<ReadableSpan[]> {
+async function finishedSpans(
+  count: number,
+  payloadSize: number,
+  namePrefix = 'fault-span',
+): Promise<ReadableSpan[]> {
   const captured: ReadableSpan[] = [];
   const provider = new BasicTracerProvider();
   provider.addSpanProcessor(
@@ -33,7 +40,7 @@ async function finishedSpans(count: number, payloadSize: number): Promise<Readab
   );
   const tracer = provider.getTracer('byte-fault-test');
   for (let index = 0; index < count; index += 1) {
-    const span = tracer.startSpan(`fault-span-${index}`, undefined, ROOT_CONTEXT);
+    const span = tracer.startSpan(`${namePrefix}-${index}`, undefined, ROOT_CONTEXT);
     span.setAttribute('neatlogs.llm.input', 'x'.repeat(payloadSize));
     span.end();
   }
@@ -82,7 +89,7 @@ describe('ByteLimitedSpanExporter fault injection', () => {
     expect(diagnostics.snapshot().spanExportFailures).toBe(2);
   });
 
-  it('overflow protobuf serialization returns undefined while upload authority is enabled; export records encode_failed, continues healthy batches, and returns FAILED', async () => {
+  it('protobuf serialization returns undefined during encodedUpperBound classification while upload authority is enabled; export records encode_failed, continues healthy batches, and returns FAILED', async () => {
     const [oversized] = await finishedSpans(1, 512);
     const [healthy] = await finishedSpans(1, 64);
     const budget = ByteLimitedSpanExporter.encodedUpperBound(healthy) * 2;
@@ -104,7 +111,7 @@ describe('ByteLimitedSpanExporter fault injection', () => {
       async shutdown() {},
     };
 
-    // Seam faked: ProtobufTraceSerializer.serializeRequest returns undefined for the oversized span.
+    // Seam faked: ProtobufTraceSerializer.serializeRequest returns undefined during encodedUpperBound classification.
     const realSerialize = ProtobufTraceSerializer.serializeRequest.bind(ProtobufTraceSerializer);
     vi.spyOn(ProtobufTraceSerializer, 'serializeRequest').mockImplementation((input) => {
       if (input.length === 1 && input[0] === oversized) {
@@ -222,6 +229,84 @@ describe('ByteLimitedSpanExporter fault injection', () => {
       expect(diagnostics.snapshot().lastUploadFailureReason).not.toBe(
         'telemetry_uploads_disabled',
       );
+    },
+  );
+
+  it.each(['throws', 'returns undefined'] as const)(
+    'exportOverflow secondary protobuf re-encode %s after encodedUpperBound schedules overflow; export skips upload authority, records encode_failed, delivers sibling spans before and after in order, and returns FAILED',
+    async (failureMode) => {
+      const [before] = await finishedSpans(1, 64, 'before-span');
+      const [oversized] = await finishedSpans(1, 1024, 'overflow-span');
+      const [after] = await finishedSpans(1, 64, 'after-span');
+      const beforeBytes = ByteLimitedSpanExporter.encodedUpperBound(before);
+      const oversizedBytes = ByteLimitedSpanExporter.encodedUpperBound(oversized);
+      const budget = beforeBytes * 2;
+      expect(oversizedBytes).toBeGreaterThan(budget);
+      expect(ByteLimitedSpanExporter.encodedUpperBound(after)).toBeLessThanOrEqual(budget);
+
+      const diagnostics = new DeliveryDiagnostics();
+      const delivered: ReadableSpan[][] = [];
+      const fetchSpy = vi.fn();
+      const authority = new HttpUploadAuthority({
+        baseUrl: 'https://uploads.example.test',
+        apiKey: 'nl_test_key',
+        fetch: fetchSpy as unknown as typeof globalThis.fetch,
+        maxPayloadBytes: 1024 * 1024,
+      });
+      const uploadSpy = vi.spyOn(authority, 'upload');
+
+      const sink: SpanExporter = {
+        export(batch, callback) {
+          delivered.push([...batch]);
+          callback({ code: ExportResultCode.SUCCESS });
+        },
+        async shutdown() {},
+      };
+
+      // Seam faked: ProtobufTraceSerializer.serializeRequest succeeds on call 1
+      // (encodedUpperBound classification -> schedules { type: "overflow" })
+      // and fails on call 2 (re-encode inside ByteLimitedSpanExporter.encoded in exportOverflow).
+      const realSerialize = ProtobufTraceSerializer.serializeRequest.bind(ProtobufTraceSerializer);
+      let oversizedSerializeCalls = 0;
+      vi.spyOn(ProtobufTraceSerializer, 'serializeRequest').mockImplementation((input) => {
+        if (input.length === 1 && input[0] === oversized) {
+          oversizedSerializeCalls += 1;
+          if (oversizedSerializeCalls === 1) {
+            return realSerialize(input);
+          }
+          if (failureMode === 'throws') {
+            throw new Error('simulated exportOverflow re-encode crash');
+          }
+          return undefined;
+        }
+        return realSerialize(input);
+      });
+
+      const exporter = new ByteLimitedSpanExporter(sink, budget, diagnostics, authority);
+      const result = await runExport(exporter, [before, oversized, after]);
+
+      expect(oversizedSerializeCalls).toBe(2);
+      expect(result.code).toBe(ExportResultCode.FAILED);
+      expect(result.error).toBeInstanceOf(Error);
+      expect(result.error?.message).toBe(
+        'one or more oversized spans failed authenticated upload',
+      );
+      expect(uploadSpy).not.toHaveBeenCalled();
+      expect(fetchSpy).not.toHaveBeenCalled();
+      expect(delivered).toEqual([[before], [after]]);
+      expect(delivered.flat().map((span) => span.name)).toEqual([
+        'before-span-0',
+        'after-span-0',
+      ]);
+      expect(diagnostics.snapshot()).toMatchObject({
+        uploadAuthorityAvailable: true,
+        spanOverflowUploads: 0,
+        spanOverflowUnavailable: 0,
+        spanOverflowFailures: 1,
+        spanExportFailures: 1,
+        lastUploadFailureStage: 'prepare',
+        lastUploadFailureReason: 'encode_failed',
+      });
     },
   );
 });
