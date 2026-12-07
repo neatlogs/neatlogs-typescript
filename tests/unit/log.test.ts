@@ -61,6 +61,29 @@ describe('log()', () => {
     expect(call.attributes['log.level']).toBe('error');
   });
 
+  it.each([
+    ['debug', 5, 'DEBUG'],
+    ['info', 9, 'INFO'],
+    ['warn', 13, 'WARN'],
+    ['warning', 13, 'WARN'],
+    ['error', 17, 'ERROR'],
+    ['critical', 21, 'FATAL'],
+  ])('sets the OTLP severity for level %s', (level, severityNumber, severityText) => {
+    log('step finished', { level });
+
+    const call = mockOtelLogger.emit.mock.calls[0][0];
+    expect(call.severityNumber).toBe(severityNumber);
+    expect(call.severityText).toBe(severityText);
+  });
+
+  it('defaults an unknown level to INFO severity', () => {
+    log('step finished', { level: 'verbose' });
+
+    const call = mockOtelLogger.emit.mock.calls[0][0];
+    expect(call.severityNumber).toBe(9);
+    expect(call.severityText).toBe('INFO');
+  });
+
   it('should replace multiple template variables', () => {
     log('Found {count} results in {time}ms', { count: 42, time: 150 });
 

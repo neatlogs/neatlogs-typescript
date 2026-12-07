@@ -6,6 +6,7 @@
  */
 
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { SeverityNumber } from '@opentelemetry/api-logs';
 import { getLogger } from './logger.js';
 import {
   getActiveNeatlogsSpan,
@@ -65,6 +66,18 @@ export function _setOtelLogger(otelLogger: any, debug: boolean): void {
  * log('Processing query: {query}', { query: 'What is TypeScript?', level: 'info' });
  * ```
  */
+/** OTLP severity for each log level; ingest reads the level from these fields. */
+const SEVERITY: Record<string, [SeverityNumber, string]> = {
+  trace: [SeverityNumber.TRACE, 'TRACE'],
+  debug: [SeverityNumber.DEBUG, 'DEBUG'],
+  info: [SeverityNumber.INFO, 'INFO'],
+  warn: [SeverityNumber.WARN, 'WARN'],
+  warning: [SeverityNumber.WARN, 'WARN'],
+  error: [SeverityNumber.ERROR, 'ERROR'],
+  critical: [SeverityNumber.FATAL, 'FATAL'],
+  fatal: [SeverityNumber.FATAL, 'FATAL'],
+};
+
 export function log(
   msgTemplate: string,
   options?: Record<string, any>,
@@ -102,7 +115,10 @@ export function log(
     }
 
     try {
+      const [severityNumber, severityText] = SEVERITY[String(level).toLowerCase()] ?? SEVERITY.info;
       otelLogger.emit({
+        severityNumber,
+        severityText,
         body: rendered,
         attributes,
         // The OTel Logs API accepts a Context, not a raw SpanContext. Passing
