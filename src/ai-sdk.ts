@@ -94,9 +94,10 @@ const AI_SDK_OTEL_MODULE = '@ai-sdk/otel';
 class LazyV7OpenTelemetryIntegration {
   readonly [NEATLOGS_V7_INTEGRATION] = true;
   private delegatePromise?: Promise<Record<string, any>>;
-  private pendingModelCall?: string;
+  private pendingSpan?: { spanType?: string; callId?: string };
+  /** Per AI SDK operation (callId): its current model span and its open tool spans. */
   private readonly modelCalls = new Map<string, Span>();
-  private readonly toolCalls = new Map<string, Span>();
+  private readonly toolCalls = new Map<string, Map<string, Span>>();
 
   constructor(
     private readonly tracer: Tracer,
@@ -116,9 +117,9 @@ class LazyV7OpenTelemetryIntegration {
         new OpenTelemetry({
           tracer: this.modelCallTracer(),
           enrichSpan: ({ spanType, callId } = {}) => {
+            this.pendingSpan = { spanType, callId };
             // Classify by the integration's own span type: the outer operation span
             // carries summed usage and must not count as another model call.
-            if (spanType === 'languageModel' && callId) this.pendingModelCall = callId;
             const kind = spanType ? V7_SPAN_KINDS[spanType] : undefined;
             return kind ? { ...this.metadata, 'openinference.span.kind': kind } : this.metadata;
           },
@@ -138,12 +139,15 @@ class LazyV7OpenTelemetryIntegration {
     return {
       startSpan: (name: string, options?: SpanOptions, context?: Context) => {
         const span = this.tracer.startSpan(name, options, context);
-        if (this.pendingModelCall) {
-          this.modelCalls.set(this.pendingModelCall, span);
-          this.pendingModelCall = undefined;
-        }
+        const { spanType, callId } = this.pendingSpan ?? {};
+        this.pendingSpan = undefined;
         const toolCallId = options?.attributes?.['gen_ai.tool.call.id'];
-        if (typeof toolCallId === 'string') this.toolCalls.set(toolCallId, span);
+        if (callId && spanType === 'languageModel') {
+          this.modelCalls.set(callId, neatlogsSpanOf(span));
+        } else if (callId && spanType === 'tool' && typeof toolCallId === 'string') {
+          const tools = this.toolCalls.get(callId) ?? new Map<string, Span>();
+          this.toolCalls.set(callId, tools.set(toolCallId, neatlogsSpanOf(span)));
+        }
         return span;
       },
       startActiveSpan: ((...args: any[]) =>
@@ -164,14 +168,35 @@ class LazyV7OpenTelemetryIntegration {
   onLanguageModelCallStart(event: unknown) {
     return this.notify('onLanguageModelCallStart', event);
   }
-  onLanguageModelCallEnd(event: unknown) {
-    return this.notify('onLanguageModelCallEnd', event);
+  /** The model call ends after its last retry; provider-executed tool spans end with it. */
+  async onLanguageModelCallEnd(event: unknown) {
+    try {
+      await this.notify('onLanguageModelCallEnd', event);
+    } finally {
+      const { callId, content } = (event ?? {}) as {
+        callId?: string;
+        content?: Array<{ type?: string; providerExecuted?: boolean; toolCallId?: string }>;
+      };
+      if (callId) {
+        this.modelCalls.delete(callId);
+        for (const part of content ?? []) {
+          if (part.type === 'tool-call' && part.providerExecuted && part.toolCallId) {
+            this.retireTool(callId, part.toolCallId);
+          }
+        }
+      }
+    }
   }
   onToolExecutionStart(event: unknown) {
     return this.notify('onToolExecutionStart', event);
   }
-  onToolExecutionEnd(event: unknown) {
-    return this.notify('onToolExecutionEnd', event);
+  async onToolExecutionEnd(event: unknown) {
+    try {
+      await this.notify('onToolExecutionEnd', event);
+    } finally {
+      const { callId, toolCall } = (event ?? {}) as { callId?: string; toolCall?: { toolCallId?: string } };
+      if (callId && toolCall?.toolCallId) this.retireTool(callId, toolCall.toolCallId);
+    }
   }
   onStepEnd(event: unknown) { return this.notify('onStepEnd', event); }
   onStepFinish(event: unknown) { return this.notify('onStepFinish', event); }
@@ -185,43 +210,53 @@ class LazyV7OpenTelemetryIntegration {
   onEmbedEnd(event: unknown) { return this.notify('onEmbedEnd', event); }
   onRerankStart(event: unknown) { return this.notify('onRerankStart', event); }
   onRerankEnd(event: unknown) { return this.notify('onRerankEnd', event); }
-  onEnd(event: unknown) { return this.notify('onEnd', event); }
-  onAbort(event: unknown) { return this.notify('onAbort', event); }
-  onError(event: unknown) { return this.notify('onError', event); }
+  onEnd(event: unknown) { return this.endOperation('onEnd', event); }
+  onAbort(event: unknown) { return this.endOperation('onAbort', event); }
+  onError(event: unknown) { return this.endOperation('onError', event); }
+
+  private async endOperation(method: string, event: unknown): Promise<void> {
+    try {
+      await this.notify(method, event);
+    } finally {
+      const callId = (event as { callId?: string } | undefined)?.callId;
+      if (callId) {
+        this.modelCalls.delete(callId);
+        this.toolCalls.delete(callId);
+      }
+    }
+  }
+
+  private retireTool(callId: string, toolCallId: string): void {
+    const tools = this.toolCalls.get(callId);
+    tools?.delete(toolCallId);
+    if (tools?.size === 0) this.toolCalls.delete(callId);
+  }
 
   async executeLanguageModelCall<T>(options: {
     execute: () => PromiseLike<T>;
   } & Record<string, unknown>): Promise<T> {
     const delegate = await this.getDelegate();
-    const callId = String(options.callId ?? '');
-    const span = this.modelCalls.get(callId);
-    // Outbound HTTP made by the provider (a gateway or pricing proxy) continues the model call's span.
+    // AI SDK retries a failed provider request with the same callId, so the binding
+    // lasts until onLanguageModelCallEnd. Outbound HTTP made by the provider (a gateway
+    // or pricing proxy) continues the model call's span on every attempt.
+    const span = this.modelCalls.get(String(options.callId ?? ''));
     const execute = span ? () => withNeatlogsSpan(span, () => options.execute()) : options.execute;
-    try {
-      const fn = delegate.executeLanguageModelCall;
-      return await (typeof fn === 'function'
-        ? Reflect.apply(fn, delegate, [{ ...options, execute }])
-        : execute());
-    } finally {
-      this.modelCalls.delete(callId);
-    }
+    const fn = delegate.executeLanguageModelCall;
+    return await (typeof fn === 'function'
+      ? Reflect.apply(fn, delegate, [{ ...options, execute }])
+      : execute());
   }
 
   async executeTool<T>(options: {
     execute: () => PromiseLike<T>;
   } & Record<string, unknown>): Promise<T> {
     const delegate = await this.getDelegate();
-    const toolCallId = String(options.toolCallId ?? '');
-    const span = this.toolCalls.get(toolCallId);
+    const span = this.toolCalls.get(String(options.callId ?? ''))?.get(String(options.toolCallId ?? ''));
     const execute = span ? () => withNeatlogsSpan(span, () => options.execute()) : options.execute;
-    try {
-      const fn = delegate.executeTool;
-      return await (typeof fn === 'function'
-        ? Reflect.apply(fn, delegate, [{ ...options, execute }])
-        : execute());
-    } finally {
-      this.toolCalls.delete(toolCallId);
-    }
+    const fn = delegate.executeTool;
+    return await (typeof fn === 'function'
+      ? Reflect.apply(fn, delegate, [{ ...options, execute }])
+      : execute());
   }
 }
 
@@ -875,6 +910,13 @@ function observeStream(source: any, observer: StreamObserver): any {
   return observed;
 }
 
+/** The Neatlogs half of each mirrored span; its IDs, not the caller tracer's, parent Neatlogs work. */
+const NEATLOGS_SPANS = new WeakMap<Span, Span>();
+
+function neatlogsSpanOf(span: Span): Span {
+  return NEATLOGS_SPANS.get(span) ?? span;
+}
+
 function createMirroredSpan(primary: Span, secondary: Span): Span {
   const mirrored: Span = {
     spanContext() {
@@ -929,6 +971,7 @@ function createMirroredSpan(primary: Span, secondary: Span): Span {
       secondary.recordException(exception, time);
     },
   };
+  NEATLOGS_SPANS.set(mirrored, secondary);
   return mirrored;
 }
 

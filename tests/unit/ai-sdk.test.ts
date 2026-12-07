@@ -1,17 +1,20 @@
 import { createRequire } from 'node:module';
-import { describe, it, expect } from 'vitest';
+import { afterEach, describe, it, expect } from 'vitest';
 import * as aiV7 from 'ai';
 import * as aiV6 from 'ai-v6';
 import type { TelemetrySettings } from 'ai-v6';
 import { MockLanguageModelV4 } from 'ai/test';
 import type { Span, Tracer } from '@opentelemetry/api';
+import { NodeTracerProvider } from '@opentelemetry/sdk-trace-node';
+import { InMemorySpanExporter, SimpleSpanProcessor } from '@opentelemetry/sdk-trace-base';
 import {
   wrapAISDK,
   createAITelemetry,
   type AITelemetryConfig,
 } from '../../src/ai-sdk.js';
 import type { TraceOptions } from '../../src/types.js';
-import { getActiveNeatlogsSpan } from '../../src/core/provider.js';
+import { _setNeatlogsProvider, getActiveNeatlogsSpan } from '../../src/core/provider.js';
+import { injectTraceContext } from '../../src/core/propagation.js';
 
 
 // @ai-sdk/otel is an optional dependency with engines >=22, so npm ci silently
@@ -300,10 +303,12 @@ describe('wrapAISDK', () => {
     const attributes = options!.enrichSpan({ spanType: 'languageModel', callId: 'call-1' });
     const modelSpan = options!.tracer.startSpan('chat test-model', { attributes: attributes as Record<string, string> });
 
-    const active = await integration.executeLanguageModelCall({ callId: 'call-1', execute: async () => getActiveNeatlogsSpan() });
-    expect(active).toBe(modelSpan);
-    expect(await integration.executeLanguageModelCall({ callId: 'call-1', execute: async () => getActiveNeatlogsSpan() }))
-      .not.toBe(modelSpan);
+    const attempt = () => integration.executeLanguageModelCall({ callId: 'call-1', execute: async () => getActiveNeatlogsSpan() });
+    expect(await attempt()).toBe(modelSpan);
+    expect(await attempt()).toBe(modelSpan);
+    await (integration as unknown as { onLanguageModelCallEnd(event: unknown): Promise<void> })
+      .onLanguageModelCallEnd({ callId: 'call-1' });
+    expect(await attempt()).not.toBe(modelSpan);
   });
 
   it('runs AI SDK v7 tool code inside its tool span', async () => {
@@ -325,6 +330,53 @@ describe('wrapAISDK', () => {
 
     expect(await integration.executeTool({ callId: 'call-1', toolCallId: 'tool-1', execute: async () => getActiveNeatlogsSpan() }))
       .toBe(toolSpan);
+  });
+
+  it('retires tool bindings when the tool, a provider-executed tool, or the operation ends', async () => {
+    let options: { tracer: Tracer; enrichSpan: (span: { spanType?: string; callId?: string }) => Record<string, unknown> } | undefined;
+    class CapturingOpenTelemetry {
+      constructor(value: typeof options) {
+        options = value;
+      }
+    }
+    const cfg = createAITelemetry({ openTelemetry: CapturingOpenTelemetry });
+    const integration = cfg.integrations[0] as unknown as {
+      onStart(event: unknown): Promise<void>;
+      onLanguageModelCallEnd(event: unknown): Promise<void>;
+      onToolExecutionEnd(event: unknown): Promise<void>;
+      onEnd(event: unknown): Promise<void>;
+      executeTool(call: { callId: string; toolCallId: string; execute: () => PromiseLike<unknown> }): Promise<unknown>;
+      modelCalls: Map<string, Span>;
+      toolCalls: Map<string, Map<string, Span>>;
+    };
+    await integration.onStart({});
+    const startTool = (callId: string, toolCallId: string) => options!.tracer.startSpan(`execute_tool ${toolCallId}`, {
+      attributes: { ...(options!.enrichSpan({ spanType: 'tool', callId }) as Record<string, string>), 'gen_ai.tool.call.id': toolCallId },
+    });
+    const activeIn = (callId: string, toolCallId: string) =>
+      integration.executeTool({ callId, toolCallId, execute: async () => getActiveNeatlogsSpan() });
+
+    const local = startTool('call-1', 'local-1');
+    const serverSide = startTool('call-1', 'server-1');
+    options!.tracer.startSpan('chat test-model', {
+      attributes: options!.enrichSpan({ spanType: 'languageModel', callId: 'call-2' }) as Record<string, string>,
+    });
+    startTool('call-2', 'local-2');
+    expect(await activeIn('call-1', 'local-1')).toBe(local);
+    expect(await activeIn('call-1', 'server-1')).toBe(serverSide);
+
+    await integration.onToolExecutionEnd({ callId: 'call-1', toolCall: { toolCallId: 'local-1' } });
+    await integration.onLanguageModelCallEnd({
+      callId: 'call-1',
+      content: [{ type: 'tool-call', toolCallId: 'server-1', providerExecuted: true }],
+    });
+    expect(await activeIn('call-1', 'local-1')).not.toBe(local);
+    expect(await activeIn('call-1', 'server-1')).not.toBe(serverSide);
+    expect(integration.toolCalls.has('call-1')).toBe(false);
+
+    await integration.onEnd({ callId: 'call-2' });
+    expect(integration.modelCalls.size).toBe(0);
+    expect(integration.toolCalls.size).toBe(0);
   });
 
   it('preserves and merges caller-supplied telemetry metadata', () => {
@@ -538,5 +590,95 @@ describe('wrapAISDK', () => {
 
     expect(twice.generateText).toBe(once.generateText);
     expect(twice.ToolLoopAgent).toBe(once.ToolLoopAgent);
+  });
+});
+
+describe.skipIf(!hasAiSdkOtel)('AI SDK v7 provider requests with @ai-sdk/otel', () => {
+  const usage = {
+    inputTokens: { total: 4, noCache: 4, cacheRead: 0, cacheWrite: 0 },
+    outputTokens: { total: 3, text: 3, reasoning: 0 },
+  };
+  const answer = {
+    content: [{ type: 'text' as const, text: 'hello from v7' }],
+    finishReason: { unified: 'stop' as const, raw: 'stop' },
+    usage,
+    warnings: [],
+  };
+  const neatlogs = new InMemorySpanExporter();
+
+  function useNeatlogsProvider() {
+    const provider = new NodeTracerProvider();
+    provider.addSpanProcessor(new SimpleSpanProcessor(neatlogs));
+    _setNeatlogsProvider(provider);
+  }
+
+  /** The parent span ID a provider request would send in its traceparent. */
+  function outboundParent(): string | undefined {
+    const carrier: Record<string, string> = {};
+    injectTraceContext(carrier);
+    return carrier.traceparent?.split('-')[2];
+  }
+
+  function modelSpanId(exporter: InMemorySpanExporter): string {
+    const [model] = exporter.getFinishedSpans().filter((span) => span.name.includes('test-model-v7'));
+    return model.spanContext().spanId;
+  }
+
+  afterEach(() => {
+    neatlogs.reset();
+    _setNeatlogsProvider(null);
+  });
+
+  it('continues the model call span on a retried provider request', async () => {
+    useNeatlogsProvider();
+    const parents: Array<string | undefined> = [];
+    const model = new MockLanguageModelV4({
+      provider: 'test-provider',
+      modelId: 'test-model-v7',
+      doGenerate: async () => {
+        parents.push(outboundParent());
+        if (parents.length === 1) {
+          throw new aiV7.APICallError({
+            message: 'provider busy',
+            url: 'https://llm.example/v1/chat',
+            requestBodyValues: {},
+            statusCode: 503,
+            responseHeaders: { 'retry-after-ms': '1' },
+            isRetryable: true,
+          });
+        }
+        return answer;
+      },
+    });
+
+    const result = await aiV7.generateText({ model, prompt: 'Say hello', maxRetries: 1, telemetry: createAITelemetry() });
+
+    expect(result.text).toBe('hello from v7');
+    expect(parents).toEqual([modelSpanId(neatlogs), modelSpanId(neatlogs)]);
+  });
+
+  it('parents provider requests to the Neatlogs model span when a caller tracer is supplied', async () => {
+    useNeatlogsProvider();
+    const callerExporter = new InMemorySpanExporter();
+    const callerProvider = new NodeTracerProvider();
+    callerProvider.addSpanProcessor(new SimpleSpanProcessor(callerExporter));
+    let parent: string | undefined;
+    const model = new MockLanguageModelV4({
+      provider: 'test-provider',
+      modelId: 'test-model-v7',
+      doGenerate: async () => {
+        parent = outboundParent();
+        return answer;
+      },
+    });
+
+    await aiV7.generateText({
+      model,
+      prompt: 'Say hello',
+      telemetry: createAITelemetry({ tracer: callerProvider.getTracer('caller') }),
+    });
+
+    expect(parent).toBe(modelSpanId(neatlogs));
+    expect(parent).not.toBe(modelSpanId(callerExporter));
   });
 });
