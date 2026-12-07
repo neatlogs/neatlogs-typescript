@@ -66,17 +66,21 @@ export function _setOtelLogger(otelLogger: any, debug: boolean): void {
  * log('Processing query: {query}', { query: 'What is TypeScript?', level: 'info' });
  * ```
  */
-/** OTLP severity for each log level; ingest reads the level from these fields. */
-const SEVERITY: Record<string, [SeverityNumber, string]> = {
-  trace: [SeverityNumber.TRACE, 'TRACE'],
-  debug: [SeverityNumber.DEBUG, 'DEBUG'],
-  info: [SeverityNumber.INFO, 'INFO'],
-  warn: [SeverityNumber.WARN, 'WARN'],
-  warning: [SeverityNumber.WARN, 'WARN'],
-  error: [SeverityNumber.ERROR, 'ERROR'],
-  critical: [SeverityNumber.FATAL, 'FATAL'],
-  fatal: [SeverityNumber.FATAL, 'FATAL'],
-};
+/**
+ * OTLP severity for each log level; ingest reads the level from these fields. A Map, so a level
+ * named like an inherited object property ("constructor", "toString") still falls back to INFO.
+ */
+const SEVERITY = new Map<string, [SeverityNumber, string]>([
+  ['trace', [SeverityNumber.TRACE, 'TRACE']],
+  ['debug', [SeverityNumber.DEBUG, 'DEBUG']],
+  ['info', [SeverityNumber.INFO, 'INFO']],
+  ['warn', [SeverityNumber.WARN, 'WARN']],
+  ['warning', [SeverityNumber.WARN, 'WARN']],
+  ['error', [SeverityNumber.ERROR, 'ERROR']],
+  ['critical', [SeverityNumber.FATAL, 'FATAL']],
+  ['fatal', [SeverityNumber.FATAL, 'FATAL']],
+]);
+const INFO_SEVERITY: [SeverityNumber, string] = [SeverityNumber.INFO, 'INFO'];
 
 export function log(
   msgTemplate: string,
@@ -115,7 +119,7 @@ export function log(
     }
 
     try {
-      const [severityNumber, severityText] = SEVERITY[String(level).toLowerCase()] ?? SEVERITY.info;
+      const [severityNumber, severityText] = SEVERITY.get(String(level).toLowerCase()) ?? INFO_SEVERITY;
       otelLogger.emit({
         severityNumber,
         severityText,

@@ -76,13 +76,18 @@ describe('log()', () => {
     expect(call.severityText).toBe(severityText);
   });
 
-  it('defaults an unknown level to INFO severity', () => {
-    log('step finished', { level: 'verbose' });
+  it.each(['verbose', 'constructor', 'toString', '__proto__', 'hasOwnProperty'])(
+    'defaults the unknown level %s to INFO severity and still emits the log',
+    (level) => {
+      log('step finished', { level });
 
-    const call = mockOtelLogger.emit.mock.calls[0][0];
-    expect(call.severityNumber).toBe(9);
-    expect(call.severityText).toBe('INFO');
-  });
+      expect(mockOtelLogger.emit).toHaveBeenCalledTimes(1);
+      const call = mockOtelLogger.emit.mock.calls[0][0];
+      expect(call.severityNumber).toBe(9);
+      expect(call.severityText).toBe('INFO');
+      expect(call.body).toBe('step finished');
+    },
+  );
 
   it('should replace multiple template variables', () => {
     log('Found {count} results in {time}ms', { count: 42, time: 150 });
