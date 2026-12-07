@@ -121,8 +121,11 @@ export interface NeatlogsOptions {
   /** Set false to validate calls without sending (default true). */
   enabled?: boolean;
   /**
-   * Extra send attempts after a network failure or a 408, 429 or 5xx reply,
-   * waiting for Retry-After when the backend sends one (default 3).
+   * Extra send attempts, waiting for Retry-After when the backend sends one (default 3).
+   * A distributed trace from `startTrace(..., { distributed: true })` carries its own IDs,
+   * which ingest dedupes, so it retries a network failure or a 408, 429 or 5xx reply.
+   * Any other upload retries only a reply proving ingest did not accept it: a 408, or a
+   * 429 or 503 with Retry-After. Otherwise a lost response could store the trace twice.
    */
   retries?: number;
   /** Called on transport errors instead of throwing (default: console.warn). */
@@ -336,17 +339,19 @@ export class Neatlogs {
         // keepalive lets the request survive a page unload (e.g. on navigation).
         keepalive: true,
       });
-      // A lost upload loses the trace's root, so retry network failures and busy replies.
+      // A lost upload loses the trace's root. Ingest dedupes an upload with its own IDs,
+      // so only that one is retried when the outcome is unknown.
+      const replayable = Boolean(expectedTraceId);
       let res: Response;
       for (let attempt = 0; ; attempt += 1) {
         try {
           res = await send();
         } catch (err) {
-          if (attempt >= this.retries) throw err;
+          if (!replayable || attempt >= this.retries) throw err;
           await sleep(retryDelayMs(attempt, null));
           continue;
         }
-        if (!RETRYABLE_STATUS.has(res.status) || attempt >= this.retries) break;
+        if (attempt >= this.retries || !shouldRetry(res, replayable)) break;
         await sleep(retryDelayMs(attempt, res.headers.get("Retry-After")));
       }
       if (!res.ok) {
@@ -371,6 +376,15 @@ export class Neatlogs {
 // --- helpers (kept local, no imports) -----------------------------------------
 
 const RETRYABLE_STATUS = new Set([408, 429, 500, 502, 503, 504]);
+
+/** Without its own IDs an upload is retried only when the reply proves it was not accepted. */
+function shouldRetry(res: Response, replayable: boolean): boolean {
+  if (replayable) return RETRYABLE_STATUS.has(res.status);
+  if (res.status === 408) return true;
+  return (res.status === 429 || res.status === 503)
+    && res.headers.get("Retry-After") !== null
+    && res.headers.get("X-Neatlogs-Error-Code") !== "WRITE_OUTCOME_UNCERTAIN";
+}
 const MAX_RETRY_DELAY_MS = 10_000;
 
 function retryDelayMs(attempt: number, retryAfter: string | null): number {

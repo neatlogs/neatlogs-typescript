@@ -255,17 +255,46 @@ describe("Neatlogs browser SDK — retries", () => {
     return new Response(JSON.stringify({ trace_id: "abc123", spans: 1 }));
   }
 
-  it("retries a network failure and then sends the trace", async () => {
+  function echoIds(turn: { traceId: string; spanId: string }) {
+    return new Response(JSON.stringify({ trace_id: turn.traceId, span_id: turn.spanId, spans: 1 }));
+  }
+
+  it("retries a distributed trace after a network failure", async () => {
     vi.useFakeTimers();
+    const onError = vi.fn();
+    const turn = new Neatlogs({ apiKey: "k", onError }).startTrace({ name: "chat" }, { distributed: true });
     vi.mocked(globalThis.fetch)
       .mockRejectedValueOnce(new TypeError("Failed to fetch"))
-      .mockResolvedValueOnce(okResponse());
-    const onError = vi.fn();
-    const pending = new Neatlogs({ apiKey: "k", onError }).trackAI({ name: "chat" });
+      .mockResolvedValueOnce(echoIds(turn));
+    const pending = turn.finish();
     await vi.runAllTimersAsync();
-    expect(await pending).toMatchObject({ ok: true, trace_id: "abc123" });
+    expect(await pending).toMatchObject({ ok: true, trace_id: turn.traceId });
     expect(globalThis.fetch).toHaveBeenCalledTimes(2);
     expect(onError).not.toHaveBeenCalled();
+  });
+
+  it("retries a distributed trace after a server error, but not a trace without its own IDs", async () => {
+    vi.useFakeTimers();
+    const turn = new Neatlogs({ apiKey: "k" }).startTrace({ name: "chat" }, { distributed: true });
+    vi.mocked(globalThis.fetch)
+      .mockResolvedValueOnce(new Response("oops", { status: 500 }))
+      .mockResolvedValueOnce(echoIds(turn));
+    const pending = turn.finish();
+    await vi.runAllTimersAsync();
+    expect(await pending).toMatchObject({ ok: true });
+    expect(globalThis.fetch).toHaveBeenCalledTimes(2);
+
+    vi.mocked(globalThis.fetch).mockClear().mockResolvedValueOnce(new Response("oops", { status: 500 }));
+    expect(await new Neatlogs({ apiKey: "k", onError: vi.fn() }).trackAI({ name: "chat" })).toMatchObject({ ok: false });
+    expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not retry a trace without its own IDs when the write outcome is uncertain", async () => {
+    vi.mocked(globalThis.fetch).mockResolvedValueOnce(new Response("uncertain", {
+      status: 503, headers: { "X-Neatlogs-Error-Code": "WRITE_OUTCOME_UNCERTAIN" },
+    }));
+    expect(await new Neatlogs({ apiKey: "k", onError: vi.fn() }).trackAI({ name: "chat" })).toMatchObject({ ok: false });
+    expect(globalThis.fetch).toHaveBeenCalledTimes(1);
   });
 
   it("waits for Retry-After before retrying a busy reply", async () => {
@@ -292,10 +321,70 @@ describe("Neatlogs browser SDK — retries", () => {
     vi.useFakeTimers();
     vi.mocked(globalThis.fetch).mockRejectedValue(new TypeError("Failed to fetch"));
     const onError = vi.fn();
-    const pending = new Neatlogs({ apiKey: "k", onError, retries: 2 }).trackAI({ name: "chat" });
+    const pending = new Neatlogs({ apiKey: "k", onError, retries: 2 })
+      .startTrace({ name: "chat" }, { distributed: true }).finish();
     await vi.runAllTimersAsync();
     expect(await pending).toMatchObject({ ok: false, error: "Failed to fetch" });
     expect(globalThis.fetch).toHaveBeenCalledTimes(3);
     expect(onError).toHaveBeenCalledOnce();
+  });
+});
+
+describe("Neatlogs browser SDK — response lost after ingest accepted the trace", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  /**
+   * Stores and charges each upload like ingest, which dedupes an upload carrying its own
+   * trace and root IDs, then drops the first response as a lost connection would.
+   */
+  function lossyIngest() {
+    const stored: any[] = [];
+    const receipts = new Set<string>();
+    let responses = 0;
+    globalThis.fetch = vi.fn(async (_url: string, init: any) => {
+      const body = JSON.parse(init.body);
+      const receipt = body.trace_id ? `${body.trace_id}:${body.span_id}` : undefined;
+      if (!receipt || !receipts.has(receipt)) {
+        if (receipt) receipts.add(receipt);
+        stored.push(body);
+      }
+      responses += 1;
+      if (responses === 1) throw new TypeError("Failed to fetch");
+      return new Response(JSON.stringify({
+        trace_id: body.trace_id ?? `generated-${stored.length}`, span_id: body.span_id, spans: 1,
+      }));
+    }) as any;
+    return stored;
+  }
+
+  it("does not resend a trackAI trace, so it is stored and charged once", async () => {
+    const stored = lossyIngest();
+    const result = await new Neatlogs({ apiKey: "k", onError: vi.fn() }).trackAI({ name: "chat" });
+    expect(result).toMatchObject({ ok: false, error: "Failed to fetch" });
+    expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+    expect(stored).toHaveLength(1);
+  });
+
+  it("does not resend a non-distributed startTrace, so it is stored and charged once", async () => {
+    const stored = lossyIngest();
+    const result = await new Neatlogs({ apiKey: "k", onError: vi.fn() }).startTrace({ name: "chat" }).finish();
+    expect(result).toMatchObject({ ok: false });
+    expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+    expect(stored).toHaveLength(1);
+  });
+
+  it("resends a distributed trace with the same IDs, which ingest stores and charges once", async () => {
+    vi.useFakeTimers();
+    const stored = lossyIngest();
+    const turn = new Neatlogs({ apiKey: "k", onError: vi.fn() }).startTrace({ name: "chat" }, { distributed: true });
+    const pending = turn.finish();
+    await vi.runAllTimersAsync();
+    expect(await pending).toMatchObject({ ok: true, trace_id: turn.traceId, span_id: turn.spanId });
+    expect(globalThis.fetch).toHaveBeenCalledTimes(2);
+    const bodies = vi.mocked(globalThis.fetch).mock.calls.map(([, init]) => (init as any).body);
+    expect(bodies[1]).toBe(bodies[0]);
+    expect(stored).toHaveLength(1);
   });
 });
