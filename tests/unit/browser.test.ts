@@ -375,6 +375,24 @@ describe("Neatlogs browser SDK — response lost after ingest accepted the trace
     expect(stored).toHaveLength(1);
   });
 
+  it("resends exactly the first payload even if the app changes the trace while a retry waits", async () => {
+    vi.useFakeTimers();
+    lossyIngest();
+    const children = [{ name: "socket_send", kind: "CHAIN" }];
+    const logs = [{ level: "info", message: "sent" }];
+    const turn = new Neatlogs({ apiKey: "k", onError: vi.fn() }).startTrace({ name: "chat" }, { distributed: true });
+    const pending = turn.finish({ children, logs });
+    children.push({ name: "late_step", kind: "CHAIN" });
+    logs.push({ level: "error", message: "changed after send" });
+    children[0].name = "renamed";
+    await vi.runAllTimersAsync();
+    expect(await pending).toMatchObject({ ok: true });
+    const bodies = vi.mocked(globalThis.fetch).mock.calls.map(([, init]) => (init as any).body);
+    expect(bodies).toHaveLength(2);
+    expect(bodies[1]).toBe(bodies[0]);
+    expect(JSON.parse(bodies[0])).toMatchObject({ children: [{ name: "socket_send" }], logs: [{ message: "sent" }] });
+  });
+
   it("resends a distributed trace with the same IDs, which ingest stores and charges once", async () => {
     vi.useFakeTimers();
     const stored = lossyIngest();

@@ -329,13 +329,16 @@ export class Neatlogs {
         ? { ...body, project: this.project }
         : body;
     try {
+      // Serialize once: every retry must carry exactly what the first attempt sent under these IDs,
+      // even if the app changes the trace's children or logs while a retry waits.
+      const serialized = JSON.stringify(payload);
       const send = () => fetch(`${this.baseUrl}/v1/trace`, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
           Authorization: `Bearer ${this.apiKey}`,
         },
-        body: JSON.stringify(payload),
+        body: serialized,
         // keepalive lets the request survive a page unload (e.g. on navigation).
         keepalive: true,
       });
