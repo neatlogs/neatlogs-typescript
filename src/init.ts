@@ -63,6 +63,7 @@ import { __version__ } from "./version.js";
 import { NeatlogsConfigurationError } from "./errors.js";
 import { DEFAULT_INGEST_ENDPOINT, exportQueueCapacity } from "./constants.js";
 import { runByDeadline } from "./core/deadline.js";
+import { useCompatibleProtobufWriter } from "./core/protobuf-runtime.js";
 import {
   DisabledUploadAuthority,
   isUploadAuthority,
@@ -460,6 +461,7 @@ export function init(options: InitOptions = {}): Promise<void> {
 }
 
 async function _performInit(options: InitOptions): Promise<void> {
+  useCompatibleProtobufWriter();
   // A new runtime must not diagnose envelopes from a previous initialization.
   clearDoctorCapture();
   const sampleRate = options.sampleRate ?? 1.0;

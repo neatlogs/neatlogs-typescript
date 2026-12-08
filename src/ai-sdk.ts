@@ -40,7 +40,18 @@ export interface CreateAITelemetryOptions {
    * Laminar). Native AI SDK spans are mirrored to both isolated pipelines.
    */
   tracer?: Tracer;
+  /**
+   * The `OpenTelemetry` integration class from `@ai-sdk/otel` (AI SDK v7). Pass it in
+   * bundled runtimes such as Cloudflare Workers, where the SDK cannot load the
+   * optional peer at runtime: `import { OpenTelemetry } from '@ai-sdk/otel'`.
+   */
+  openTelemetry?: AISDKOpenTelemetry;
 }
+
+type AISDKOpenTelemetry = new (options: {
+  tracer: Tracer;
+  enrichSpan: (span: { spanType?: string; callId?: string }) => Record<string, AttributeValue>;
+}) => unknown;
 
 export interface AITelemetryConfig {
   isEnabled: true;
@@ -62,6 +73,16 @@ interface V7TelemetryIntegration {
 }
 
 const NEATLOGS_V7_INTEGRATION = Symbol('neatlogs.ai-sdk.v7-integration');
+
+/** Span kinds for the `spanType` values `@ai-sdk/otel` passes to `enrichSpan`. */
+const V7_SPAN_KINDS: Record<string, string> = {
+  operation: 'CHAIN',
+  step: 'CHAIN',
+  languageModel: 'LLM',
+  tool: 'TOOL',
+  embedding: 'EMBEDDING',
+  reranking: 'RERANKER',
+};
 const AI_SDK_OTEL_MODULE = '@ai-sdk/otel';
 
 /**
@@ -73,21 +94,35 @@ const AI_SDK_OTEL_MODULE = '@ai-sdk/otel';
 class LazyV7OpenTelemetryIntegration {
   readonly [NEATLOGS_V7_INTEGRATION] = true;
   private delegatePromise?: Promise<Record<string, any>>;
+  private pendingSpan?: { spanType?: string; callId?: string };
+  /** Per AI SDK operation (callId): its current model span and its open tool spans. */
+  private readonly modelCalls = new Map<string, Span>();
+  private readonly toolCalls = new Map<string, Map<string, Span>>();
 
   constructor(
     private readonly tracer: Tracer,
     private readonly metadata: Record<string, AttributeValue>,
+    private readonly openTelemetry?: AISDKOpenTelemetry,
   ) {}
 
   private getDelegate(): Promise<Record<string, any>> {
     // Keep the v7-only adapter out of TypeScript's eager module resolution.
     // npm skips this optional dependency on Node 18/20 because AI SDK v7 and
     // @ai-sdk/otel require Node 22; v6 consumers must still be able to build.
-    return (this.delegatePromise ??= import(AI_SDK_OTEL_MODULE)
+    const integration = this.openTelemetry
+      ? Promise.resolve({ OpenTelemetry: this.openTelemetry })
+      : import(AI_SDK_OTEL_MODULE) as Promise<{ OpenTelemetry: AISDKOpenTelemetry }>;
+    return (this.delegatePromise ??= integration
       .then(({ OpenTelemetry }) =>
         new OpenTelemetry({
-          tracer: this.tracer,
-          enrichSpan: () => this.metadata,
+          tracer: this.modelCallTracer(),
+          enrichSpan: ({ spanType, callId } = {}) => {
+            this.pendingSpan = { spanType, callId };
+            // Classify by the integration's own span type: the outer operation span
+            // carries summed usage and must not count as another model call.
+            const kind = spanType ? V7_SPAN_KINDS[spanType] : undefined;
+            return kind ? { ...this.metadata, 'openinference.span.kind': kind } : this.metadata;
+          },
         }) as unknown as Record<string, any>,
       )
       .catch((error: unknown) => {
@@ -97,6 +132,27 @@ class LazyV7OpenTelemetryIntegration {
             detail,
         );
       }));
+  }
+
+  /** Remembers model and tool spans so provider requests and tool code run inside them. */
+  private modelCallTracer(): Tracer {
+    return {
+      startSpan: (name: string, options?: SpanOptions, context?: Context) => {
+        const span = this.tracer.startSpan(name, options, context);
+        const { spanType, callId } = this.pendingSpan ?? {};
+        this.pendingSpan = undefined;
+        const toolCallId = options?.attributes?.['gen_ai.tool.call.id'];
+        if (callId && spanType === 'languageModel') {
+          this.modelCalls.set(callId, neatlogsSpanOf(span));
+        } else if (callId && spanType === 'tool' && typeof toolCallId === 'string') {
+          const tools = this.toolCalls.get(callId) ?? new Map<string, Span>();
+          this.toolCalls.set(callId, tools.set(toolCallId, neatlogsSpanOf(span)));
+        }
+        return span;
+      },
+      startActiveSpan: ((...args: any[]) =>
+        (this.tracer.startActiveSpan as (...inner: any[]) => any)(...args)) as Tracer['startActiveSpan'],
+    };
   }
 
   private async notify(method: string, event: unknown): Promise<void> {
@@ -112,14 +168,35 @@ class LazyV7OpenTelemetryIntegration {
   onLanguageModelCallStart(event: unknown) {
     return this.notify('onLanguageModelCallStart', event);
   }
-  onLanguageModelCallEnd(event: unknown) {
-    return this.notify('onLanguageModelCallEnd', event);
+  /** The model call ends after its last retry; provider-executed tool spans end with it. */
+  async onLanguageModelCallEnd(event: unknown) {
+    try {
+      await this.notify('onLanguageModelCallEnd', event);
+    } finally {
+      const { callId, content } = (event ?? {}) as {
+        callId?: string;
+        content?: Array<{ type?: string; providerExecuted?: boolean; toolCallId?: string }>;
+      };
+      if (callId) {
+        this.modelCalls.delete(callId);
+        for (const part of content ?? []) {
+          if (part.type === 'tool-call' && part.providerExecuted && part.toolCallId) {
+            this.retireTool(callId, part.toolCallId);
+          }
+        }
+      }
+    }
   }
   onToolExecutionStart(event: unknown) {
     return this.notify('onToolExecutionStart', event);
   }
-  onToolExecutionEnd(event: unknown) {
-    return this.notify('onToolExecutionEnd', event);
+  async onToolExecutionEnd(event: unknown) {
+    try {
+      await this.notify('onToolExecutionEnd', event);
+    } finally {
+      const { callId, toolCall } = (event ?? {}) as { callId?: string; toolCall?: { toolCallId?: string } };
+      if (callId && toolCall?.toolCallId) this.retireTool(callId, toolCall.toolCallId);
+    }
   }
   onStepEnd(event: unknown) { return this.notify('onStepEnd', event); }
   onStepFinish(event: unknown) { return this.notify('onStepFinish', event); }
@@ -133,28 +210,53 @@ class LazyV7OpenTelemetryIntegration {
   onEmbedEnd(event: unknown) { return this.notify('onEmbedEnd', event); }
   onRerankStart(event: unknown) { return this.notify('onRerankStart', event); }
   onRerankEnd(event: unknown) { return this.notify('onRerankEnd', event); }
-  onEnd(event: unknown) { return this.notify('onEnd', event); }
-  onAbort(event: unknown) { return this.notify('onAbort', event); }
-  onError(event: unknown) { return this.notify('onError', event); }
+  onEnd(event: unknown) { return this.endOperation('onEnd', event); }
+  onAbort(event: unknown) { return this.endOperation('onAbort', event); }
+  onError(event: unknown) { return this.endOperation('onError', event); }
+
+  private async endOperation(method: string, event: unknown): Promise<void> {
+    try {
+      await this.notify(method, event);
+    } finally {
+      const callId = (event as { callId?: string } | undefined)?.callId;
+      if (callId) {
+        this.modelCalls.delete(callId);
+        this.toolCalls.delete(callId);
+      }
+    }
+  }
+
+  private retireTool(callId: string, toolCallId: string): void {
+    const tools = this.toolCalls.get(callId);
+    tools?.delete(toolCallId);
+    if (tools?.size === 0) this.toolCalls.delete(callId);
+  }
 
   async executeLanguageModelCall<T>(options: {
     execute: () => PromiseLike<T>;
   } & Record<string, unknown>): Promise<T> {
     const delegate = await this.getDelegate();
+    // AI SDK retries a failed provider request with the same callId, so the binding
+    // lasts until onLanguageModelCallEnd. Outbound HTTP made by the provider (a gateway
+    // or pricing proxy) continues the model call's span on every attempt.
+    const span = this.modelCalls.get(String(options.callId ?? ''));
+    const execute = span ? () => withNeatlogsSpan(span, () => options.execute()) : options.execute;
     const fn = delegate.executeLanguageModelCall;
-    return typeof fn === 'function'
-      ? Reflect.apply(fn, delegate, [options])
-      : options.execute();
+    return await (typeof fn === 'function'
+      ? Reflect.apply(fn, delegate, [{ ...options, execute }])
+      : execute());
   }
 
   async executeTool<T>(options: {
     execute: () => PromiseLike<T>;
   } & Record<string, unknown>): Promise<T> {
     const delegate = await this.getDelegate();
+    const span = this.toolCalls.get(String(options.callId ?? ''))?.get(String(options.toolCallId ?? ''));
+    const execute = span ? () => withNeatlogsSpan(span, () => options.execute()) : options.execute;
     const fn = delegate.executeTool;
-    return typeof fn === 'function'
-      ? Reflect.apply(fn, delegate, [options])
-      : options.execute();
+    return await (typeof fn === 'function'
+      ? Reflect.apply(fn, delegate, [{ ...options, execute }])
+      : execute());
   }
 }
 
@@ -183,7 +285,7 @@ export function createAITelemetry(
     // The marker is an implementation detail used only when Neatlogs owns the
     // telemetry stream. Do not leak it into caller-owned providers.
     metadata,
-    integrations: [new LazyV7OpenTelemetryIntegration(tracer, metadata)],
+    integrations: [new LazyV7OpenTelemetryIntegration(tracer, metadata, opts.openTelemetry)],
   };
 }
 
@@ -808,6 +910,13 @@ function observeStream(source: any, observer: StreamObserver): any {
   return observed;
 }
 
+/** The Neatlogs half of each mirrored span; its IDs, not the caller tracer's, parent Neatlogs work. */
+const NEATLOGS_SPANS = new WeakMap<Span, Span>();
+
+function neatlogsSpanOf(span: Span): Span {
+  return NEATLOGS_SPANS.get(span) ?? span;
+}
+
 function createMirroredSpan(primary: Span, secondary: Span): Span {
   const mirrored: Span = {
     spanContext() {
@@ -862,6 +971,7 @@ function createMirroredSpan(primary: Span, secondary: Span): Span {
       secondary.recordException(exception, time);
     },
   };
+  NEATLOGS_SPANS.set(mirrored, secondary);
   return mirrored;
 }
 
