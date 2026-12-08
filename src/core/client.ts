@@ -63,6 +63,8 @@ export interface ClientOptions {
   tags?: string[];
   captureLogs?: boolean;
   batchSize?: number;
+  /** Maximum encoded OTLP byte budget per span export request. Defaults to 4 MiB. */
+  maxExportBytes?: number;
   flushInterval?: number;
   disableExport?: boolean;
   mask?: MaskFunction;
@@ -158,6 +160,13 @@ export class Client {
         "sampleRate must be a finite number between 0 and 1.",
       );
     }
+    if (
+      options.maxExportBytes !== undefined &&
+      (!Number.isSafeInteger(options.maxExportBytes) ||
+        options.maxExportBytes <= 0)
+    ) {
+      throw new RangeError("maxExportBytes must be a positive safe integer");
+    }
 
     this.workflowName = workflowName;
     const resourceAttributes: Record<string, string | number | boolean> = {
@@ -217,7 +226,7 @@ export class Client {
               headers: { "x-api-key": apiKey },
               compression: CompressionAlgorithm.GZIP,
             }),
-          undefined,
+          options.maxExportBytes,
           this.diagnostics,
           uploadAuthority,
         ),

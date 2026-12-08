@@ -34,6 +34,18 @@ vi.mock('../../src/core/otlp-trace-exporter.js', () => ({
   OTLPTraceExporter: vi.fn().mockImplementation(() => ({})),
 }));
 
+vi.mock('../../src/core/byte-limited-exporter.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/core/byte-limited-exporter.js')>();
+  const ByteLimitedSpanExporter = vi.fn().mockImplementation(
+    (...args: ConstructorParameters<typeof actual.ByteLimitedSpanExporter>) =>
+      new actual.ByteLimitedSpanExporter(...args),
+  );
+  return {
+    ...actual,
+    ByteLimitedSpanExporter,
+  };
+});
+
 vi.mock('@opentelemetry/exporter-logs-otlp-proto', () => ({
   OTLPLogExporter: vi.fn().mockImplementation(() => ({})),
 }));
@@ -487,5 +499,28 @@ describe('shutdown() edge cases', () => {
 
     expect(getSessionConfig().workflowName).toBe('wf-second');
     await shutdown();
+  });
+
+  it('validates maxExportBytes in init() and forwards positive safe integers to ByteLimitedSpanExporter', async () => {
+    const { ByteLimitedSpanExporter } = await import('../../src/core/byte-limited-exporter.js');
+    (ByteLimitedSpanExporter as any).mockClear();
+
+    for (const invalid of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+      await expect(
+        init({ apiKey: 'key-invalid', disableExport: true, maxExportBytes: invalid }),
+      ).rejects.toThrow(RangeError);
+    }
+    expect(ByteLimitedSpanExporter).not.toHaveBeenCalled();
+
+    try {
+      await expect(
+        init({ apiKey: 'key-valid', disableExport: false, maxExportBytes: 64 * 1024 }),
+      ).resolves.toBeUndefined();
+
+      expect(ByteLimitedSpanExporter).toHaveBeenCalledTimes(1);
+      expect((ByteLimitedSpanExporter as any).mock.calls[0][1]).toBe(64 * 1024);
+    } finally {
+      await shutdown();
+    }
   });
 });

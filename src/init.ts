@@ -38,7 +38,10 @@ import { getRegisteredClients } from "./core/client-registry.js";
 import { registerCaptureProvider } from './dataset/capture-scope.js';
 import { FilteringExporter } from "./core/filtering-exporter.js";
 import { capturePreparedSpans, clearDoctorCapture } from "./core/doctor-capture.js";
-import { ByteLimitedSpanExporter } from "./core/byte-limited-exporter.js";
+import {
+  ByteLimitedSpanExporter,
+  DEFAULT_MAX_EXPORT_BYTES,
+} from "./core/byte-limited-exporter.js";
 import { MaskingLogExporter } from "./core/masking-log-exporter.js";
 import { discardPendingMediaOwner } from "./core/media.js";
 import {
@@ -181,6 +184,7 @@ const INIT_OPTION_KEYS = new Set<keyof InitOptions>([
   "version",
   "endpoint",
   "batchSize",
+  "maxExportBytes",
   "flushInterval",
   "piiEnabled",
   "piiSpanTypes",
@@ -240,6 +244,12 @@ function validateInitOptions(options: InitOptions): void {
       options.sampleRate > 1)
   ) {
     throw new RangeError("sampleRate must be a finite number between 0 and 1.");
+  }
+  if (
+    options.maxExportBytes !== undefined &&
+    (!Number.isSafeInteger(options.maxExportBytes) || options.maxExportBytes <= 0)
+  ) {
+    throw new RangeError("maxExportBytes must be a positive safe integer");
   }
   if (
     options.uploadAuthority !== undefined &&
@@ -358,6 +368,7 @@ function initIdentity(options: InitOptions): InitIdentity {
     version: options.version ?? null,
     endpoint: resolveInitEndpoint(options.endpoint),
     batchSize: options.batchSize ?? 100,
+    maxExportBytes: options.maxExportBytes ?? DEFAULT_MAX_EXPORT_BYTES,
     flushInterval: options.flushInterval ?? 5,
     piiEnabled: options.piiEnabled ?? null,
     piiSpanTypes: options.piiSpanTypes ?? [],
@@ -631,7 +642,7 @@ async function _performInit(options: InitOptions): Promise<void> {
             },
             compression: CompressionAlgorithm.GZIP,
           }),
-          undefined,
+          options.maxExportBytes,
           _deliveryDiagnostics,
           uploadAuthority,
         ));

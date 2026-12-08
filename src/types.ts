@@ -127,6 +127,8 @@ export interface InitOptions {
   endpoint?: string;
   /** Maximum spans per export batch. Defaults to 100. */
   batchSize?: number;
+  /** Maximum encoded OTLP byte budget per span export request. Defaults to 4 MiB. */
+  maxExportBytes?: number;
   /** Seconds between batch flushes. Defaults to 5. */
   flushInterval?: number;
   /** Override team-level PII redaction toggle. true = enable, false = disable. */

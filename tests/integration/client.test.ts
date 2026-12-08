@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ReadableSpan, SpanExporter } from "@opentelemetry/sdk-trace-base";
 import type { ExportResult } from "@opentelemetry/core";
+import { ProtobufTraceSerializer } from "@opentelemetry/otlp-transformer";
 import {
   InMemoryLogRecordExporter,
   SimpleLogRecordProcessor,
@@ -371,6 +372,66 @@ describe("Client", () => {
     } finally {
       if (previous === undefined) delete process.env.OTEL_RESOURCE_ATTRIBUTES;
       else process.env.OTEL_RESOURCE_ATTRIBUTES = previous;
+    }
+  });
+
+  it.each([0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY])(
+    "rejects invalid maxExportBytes %s before creating a provider",
+    (maxExportBytes) => {
+      expect(
+        () =>
+          new Client({
+            apiKey: "unused",
+            workflowName: "invalid-byte-limit",
+            disableExport: true,
+            maxExportBytes,
+          }),
+      ).toThrow("maxExportBytes must be a positive safe integer");
+    },
+  );
+
+  it("splits multi-span batches in Client using configured maxExportBytes", async () => {
+    const batches: ReadableSpan[][] = [];
+    const exporter: SpanExporter = {
+      export(spans, callback) {
+        batches.push([...spans]);
+        callback({ code: 0 });
+      },
+      async shutdown() {},
+      async forceFlush() {},
+    };
+    const client = new Client({
+      apiKey: "unused",
+      workflowName: "byte-limited-client",
+      spanExporter: exporter,
+      maxExportBytes: 2500,
+      flushInterval: 60,
+    });
+    clients.push(client);
+
+    const tracer = client.getTracer("byte-limit-integration");
+    for (let index = 0; index < 3; index += 1) {
+      const s = tracer.startSpan(`client-span-${index}`);
+      s.setAttribute("neatlogs.llm.input", "a".repeat(1200));
+      s.end();
+    }
+    await client.flush();
+
+    expect(batches.map((batch) => batch.map((span) => span.name))).toEqual([
+      ["client-span-0"],
+      ["client-span-1"],
+      ["client-span-2", "neatlogs.trace.complete"],
+      ["neatlogs.trace.complete", "neatlogs.trace.complete"],
+    ]);
+
+    const unsplitEncoded = ProtobufTraceSerializer.serializeRequest(batches.flat());
+    expect(unsplitEncoded).toBeDefined();
+    expect(unsplitEncoded!.byteLength).toBeGreaterThan(2500);
+
+    for (const batch of batches) {
+      const encoded = ProtobufTraceSerializer.serializeRequest(batch);
+      expect(encoded).toBeDefined();
+      expect(encoded!.byteLength).toBeLessThanOrEqual(2500);
     }
   });
 });
