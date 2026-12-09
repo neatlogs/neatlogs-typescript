@@ -19,6 +19,8 @@ import {
   compactEvidence,
   advisoryFailureReason,
   analyzeWithGemini,
+  isTransientNpmError,
+  retryTransient,
 } from './analyze-upstream.mjs';
 
 test('packageSurface keeps only compatibility-relevant package metadata', () => {
@@ -175,4 +177,48 @@ test('failed optional advisory writes a failed artifact but leaves the workflow 
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test('retryTransient retries a brief registry 404 and returns the later result', async () => {
+  const waits = [];
+  let calls = 0;
+  const result = await retryTransient(async () => {
+    calls += 1;
+    if (calls < 3) throw Object.assign(new Error('Command failed: npm pack ai@7.0.185'), { stderr: 'npm error code E404\nnpm error 404 Not Found' });
+    return 'packed';
+  }, { delayMs: 10, sleep: async (ms) => { waits.push(ms); } });
+  assert.equal(result, 'packed');
+  assert.equal(calls, 3);
+  assert.deepEqual(waits, [10, 20]);
+});
+
+test('retryTransient gives up after the attempt limit and rethrows the last error', async () => {
+  let calls = 0;
+  await assert.rejects(
+    retryTransient(async () => {
+      calls += 1;
+      throw Object.assign(new Error('npm pack failed'), { stderr: 'npm error code E404' });
+    }, { attempts: 3, sleep: async () => {} }),
+    /npm pack failed/,
+  );
+  assert.equal(calls, 3);
+});
+
+test('retryTransient does not retry errors that are not transient', async () => {
+  let calls = 0;
+  await assert.rejects(
+    retryTransient(async () => {
+      calls += 1;
+      throw new Error('npm pack returned no file manifest for ai@7.0.185');
+    }, { sleep: async () => {} }),
+    /no file manifest/,
+  );
+  assert.equal(calls, 1);
+});
+
+test('isTransientNpmError treats 429 and 5xx registry responses as transient but not 404 metadata', () => {
+  assert.equal(isTransientNpmError(Object.assign(new Error('x'), { status: 503 })), true);
+  assert.equal(isTransientNpmError(Object.assign(new Error('x'), { status: 429 })), true);
+  assert.equal(isTransientNpmError(Object.assign(new Error('x'), { status: 404 })), false);
+  assert.equal(isTransientNpmError(Object.assign(new Error('x'), { stderr: 'npm error code ECONNRESET' })), true);
 });
