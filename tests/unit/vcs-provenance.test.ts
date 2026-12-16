@@ -14,6 +14,12 @@ import {
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { Client } from '../../src/core/client.js';
+import {
+  FILE_PATH,
+  FILE_REVISION,
+  sourceFileAttributes,
+  withoutAbsolutePaths,
+} from '../../src/core/code-location.js';
 import { trace } from '../../src/core/context.js';
 import { FilteringExporter } from '../../src/core/filtering-exporter.js';
 import { OTLPTraceExporter } from '../../src/core/otlp-trace-exporter.js';
@@ -447,6 +453,80 @@ describe('call sites of auto-captured spans', () => {
     const [span] = sink.getFinishedSpans();
     expect(span.attributes['neatlogs.code.file.path']).toBe('handlers/dm.ts');
     expect(span.attributes).not.toHaveProperty('neatlogs.code.line.number');
+  });
+});
+
+describe('file paths', () => {
+  afterEach(async () => {
+    await shutdown();
+    vi.unstubAllEnvs();
+    vi.restoreAllMocks();
+  });
+
+  it('names the commit that tracks a file in a repository', () => {
+    const root = tempDir();
+    fakeRepo(root, { tracked: ['src/social/dm.ts'] });
+    expect(sourceFileAttributes(join(root, 'src/social/dm.ts'))).toEqual({
+      [FILE_PATH]: 'src/social/dm.ts',
+      [FILE_REVISION]: SHA,
+    });
+    const built = write(join(root, 'dist/social/dm.js'));
+    expect(sourceFileAttributes(built)).toEqual({ [FILE_PATH]: 'dist/social/dm.js' });
+    vi.stubEnv('NEATLOGS_VCS_DETECT', 'false');
+    expect(sourceFileAttributes(write(join(root, 'src/other.ts')))).toEqual({ [FILE_PATH]: 'other.ts' });
+  });
+
+  it('starts at the application folder when there is no repository', () => {
+    const app = join(tempDir(), 'srv', 'app');
+    write(join(app, 'package.json'), '{}');
+    write(join(app, 'dist', 'package.json'), '{}');
+    expect(sourceFileAttributes(join(app, 'dist/social/dm.js'))).toEqual({ [FILE_PATH]: 'dist/social/dm.js' });
+    expect(sourceFileAttributes(join(app, 'node_modules/@acme/agent/index.js'))).toEqual({
+      [FILE_PATH]: 'node_modules/@acme/agent/index.js',
+    });
+
+    // No package.json: the working directory when it holds the file, else the file name alone.
+    const plain = tempDir();
+    vi.spyOn(process, 'cwd').mockReturnValue(plain);
+    expect(sourceFileAttributes(join(plain, 'src/dm.js'))).toEqual({ [FILE_PATH]: 'src/dm.js' });
+    expect(sourceFileAttributes(join(tempDir(), 'src/dm.js'))).toEqual({ [FILE_PATH]: 'dm.js' });
+  });
+
+  it('does not start at the home folder', () => {
+    const home = tempDir();
+    vi.stubEnv('HOME', home);
+    write(join(home, 'package.json'), '{}');
+    expect(sourceFileAttributes(join(home, 'clients/acme/agent.js'))).toEqual({ [FILE_PATH]: 'agent.js' });
+  });
+
+  it.each([
+    ['/srv/secret/agent.js', 'agent.js'],
+    ['../agent.js', undefined],
+    ['C:\\srv\\agent.js', undefined],
+    ['file:///srv/agent.js', undefined],
+    ['~/agent.js', undefined],
+    ['src/agent.js', 'src/agent.js'],
+  ])('never exports %s as it is when absolute', (value, expected) => {
+    const path = expected ? { [FILE_PATH]: expected, 'code.filepath': expected } : {};
+    expect(withoutAbsolutePaths({ [FILE_PATH]: value, 'code.filepath': value, step: 1 })).toEqual({ ...path, step: 1 });
+  });
+
+  it('cleans paths in the exporter and does not confirm one the caller set', async () => {
+    await init({ apiKey: 'test', disableExport: true, registerShutdownHandlers: false });
+    const sink = new InMemorySpanExporter();
+    getTracerProvider().addSpanProcessor(new SimpleSpanProcessor(new FilteringExporter(sink)));
+    await trace({ name: 'here', kind: 'WORKFLOW' }, async () => {});
+    await trace({ name: 'mapped', kind: 'WORKFLOW', [FILE_PATH]: '/srv/secret/dm.ts' }, async () => {});
+    const find = (name: string) => sink.getFinishedSpans().find((span) => span.name === name)?.attributes;
+    await vi.waitFor(() => expect(find('mapped')).toBeDefined());
+
+    expect(find('here')).toMatchObject({
+      [FILE_PATH]: 'tests/unit/vcs-provenance.test.ts',
+      [FILE_REVISION]: expect.stringMatching(/^[0-9a-f]{40}$/),
+    });
+    expect(find('mapped')![FILE_PATH]).toBe('dm.ts');
+    expect(find('mapped')).not.toHaveProperty([FILE_REVISION]);
+    expect(JSON.stringify(find('mapped'))).not.toContain('/srv/secret');
   });
 });
 

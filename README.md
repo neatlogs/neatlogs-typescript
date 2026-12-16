@@ -737,6 +737,10 @@ Built output such as `dist/` is usually not tracked by git, and container images
 `.git`. Pass the commit at build time there (`docker build --build-arg GIT_SHA=$(git rev-parse HEAD)`
 with `ENV NEATLOGS_RELEASE=$GIT_SHA`).
 
+The file that started a span is never sent as an absolute path: it starts at your repository, or at
+your application's folder when there is no `.git`. `neatlogs.code.file.revision` names the commit in
+which git tracks the file, when that is known.
+
 ### Programmatic Configuration
 
 All configuration is passed via `init()` options. See the [InitOptions table](#initoptions) above.

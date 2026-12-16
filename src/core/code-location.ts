@@ -1,7 +1,20 @@
 /** Source locations of application code: path formatting and the caller lookup. */
+import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { isAbsolute, relative, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
+
+import type { Attributes } from '@opentelemetry/api';
+
+import { VCS_REVISION, autoDetectEnabled, readCheckout } from './vcs.js';
+
+export const FILE_PATH = 'neatlogs.code.file.path';
+/** The commit in which git tracks the file at that path. Absent when not known. */
+export const FILE_REVISION = 'neatlogs.code.file.revision';
+
+const PATH_KEYS = [FILE_PATH, 'code.file.path', 'code.filepath'];
+const NAMESPACE_KEYS = ['neatlogs.code.namespace', 'code.namespace'];
+const MAX_SOURCE_FILES = 8192;
 
 const FRAME = /^\s*at (?:(.*?) \()?((?:file:\/\/|\/|[A-Za-z]:[\\/]).*?):(\d+):\d+\)?$/;
 const MAX_FRAMES = 64;
@@ -13,14 +26,81 @@ export function codeLocationCaptureEnabled(): boolean {
   );
 }
 
-/** Omit the home-directory prefix from user source paths. */
-export function codeFilePath(filename: string): string {
-  const fromHome = relative(homedir(), filename);
-  const file =
-    fromHome && fromHome !== '..' && !fromHome.startsWith('..' + sep) && !isAbsolute(fromHome)
-      ? fromHome
-      : filename;
-  return file.split(sep).join('/');
+function inside(file: string, folder: string): string | undefined {
+  const path = relative(folder, file);
+  const outside = !path || path === '..' || path.startsWith(`..${sep}`) || isAbsolute(path);
+  return outside ? undefined : path.split(sep).join('/');
+}
+
+/** Neither the home nor the root folder says where an application starts. */
+function isSharedFolder(folder: string): boolean {
+  return folder === dirname(folder) || folder === homedir();
+}
+
+/** The outermost folder with a package.json, below the home and root folders. */
+function projectFolder(file: string): string | undefined {
+  let found: string | undefined;
+  for (let folder = dirname(file); !isSharedFolder(folder); folder = dirname(folder)) {
+    if (existsSync(join(folder, 'package.json'))) found = folder;
+  }
+  return found;
+}
+
+type SourceFileAttributes = { [FILE_PATH]: string; [FILE_REVISION]?: string };
+
+function locate(file: string): SourceFileAttributes {
+  const installed = file.lastIndexOf(`${sep}node_modules${sep}`);
+  if (installed >= 0) return { [FILE_PATH]: file.slice(installed + 1).split(sep).join('/') };
+  const checkout = autoDetectEnabled(process.env) ? readCheckout(file) : undefined;
+  if (checkout) {
+    return {
+      [FILE_PATH]: checkout.sourcePath,
+      ...(checkout.tracksSource ? { [FILE_REVISION]: checkout.attributes[VCS_REVISION] } : {}),
+    };
+  }
+  const folder = projectFolder(file) ?? process.cwd();
+  const path = isSharedFolder(folder) ? undefined : inside(file, folder);
+  return { [FILE_PATH]: path ?? basename(file) };
+}
+
+const sourceFiles = new Map<string, SourceFileAttributes>();
+
+/**
+ * Where an application file is in its repository, never its absolute path.
+ * Without a repository the path starts at the application's own folder, and
+ * nothing confirms it.
+ */
+export function sourceFileAttributes(file: string): SourceFileAttributes {
+  let attributes = sourceFiles.get(file);
+  if (!attributes) {
+    try {
+      attributes = locate(file);
+    } catch {
+      attributes = { [FILE_PATH]: basename(file) };
+    }
+    if (sourceFiles.size < MAX_SOURCE_FILES) sourceFiles.set(file, attributes);
+  }
+  return attributes;
+}
+
+function isUnsafePath(value: unknown): value is string {
+  return (
+    typeof value === 'string' &&
+    (/^(?:[\\/~]|file:|[A-Za-z]:)/.test(value) || value.split(/[\\/]/).includes('..'))
+  );
+}
+
+/** Span attributes whose source locations, whoever set them, are safe to export. */
+export function withoutAbsolutePaths(attributes: Attributes): Attributes {
+  const unsafe = [...PATH_KEYS, ...NAMESPACE_KEYS].filter((key) => isUnsafePath(attributes[key]));
+  if (unsafe.length === 0) return attributes;
+  const cleaned = { ...attributes };
+  for (const key of unsafe) {
+    const value = attributes[key] as string;
+    delete cleaned[key];
+    if (PATH_KEYS.includes(key) && isAbsolute(value)) cleaned[key] = sourceFileAttributes(value)[FILE_PATH];
+  }
+  return cleaned;
 }
 
 function frameFile(location: string): string {
@@ -85,14 +165,14 @@ export function applicationSourceFile(): string | undefined {
 }
 
 /** `neatlogs.code.*` attributes of the nearest application frame on the stack. */
-export function userCallSite(): Record<string, string | number> | undefined {
+export function userCallSite(): Attributes | undefined {
   const frame = applicationFrame();
   if (!frame) return undefined;
-  const path = codeFilePath(frame.file);
+  const source = sourceFileAttributes(frame.file);
   return {
-    'neatlogs.code.file.path': path,
+    ...source,
     'neatlogs.code.line.number': frame.line,
     ...(frame.functionName ? { 'neatlogs.code.function.name': frame.functionName } : {}),
-    'neatlogs.code.namespace': path.replace(/\.[^./\\]+$/, ''),
+    'neatlogs.code.namespace': source[FILE_PATH].replace(/\.[^./\\]+$/, ''),
   };
 }

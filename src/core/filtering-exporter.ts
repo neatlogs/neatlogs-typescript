@@ -19,7 +19,8 @@ import {
 } from './media.js';
 import { DisabledUploadAuthority, type UploadAuthority } from './upload-authority.js';
 import { isHttpSpan } from './http-span.js';
-import { CommitIdentity } from './vcs.js';
+import { withoutAbsolutePaths } from './code-location.js';
+import { CommitIdentity, withoutRepositoryCredentials } from './vcs.js';
 import { captureExportSettled } from '../dataset/capture-scope.js';
 
 const MEDIA_RESOLUTION_CONCURRENCY = 4;
@@ -149,6 +150,17 @@ function maskedReadableSpan(span: ReadableSpan, data: Record<string, any>): Read
   };
 }
 
+/** `span` without credentials or absolute paths, whichever provider's resource it carries. */
+function exportableSpan(span: ReadableSpan, commitIdentity: CommitIdentity): ReadableSpan {
+  const resource = commitIdentity.applyTo(span.resource);
+  const attributes = withoutAbsolutePaths(withoutRepositoryCredentials(span.attributes));
+  if (resource === span.resource && attributes === span.attributes) return span;
+  return Object.create(span, {
+    resource: { value: resource, enumerable: true },
+    attributes: { value: attributes, enumerable: true },
+  }) as ReadableSpan;
+}
+
 export class FilteringExporter implements SpanExporter {
   constructor(
     private readonly _delegate: SpanExporter,
@@ -211,7 +223,7 @@ export class FilteringExporter implements SpanExporter {
       };
     }).then((prepared) =>
       prepared.map(({ span, mediaReady }) => ({
-        span: span && this.commitIdentity.exportable(span),
+        span: span && exportableSpan(span, this.commitIdentity),
         mediaReady,
       })),
     ).then(

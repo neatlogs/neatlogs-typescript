@@ -20,7 +20,6 @@ import { dirname, join, normalize, relative, resolve, sep } from 'node:path';
 
 import type { Attributes } from '@opentelemetry/api';
 import { Resource } from '@opentelemetry/resources';
-import type { ReadableSpan } from '@opentelemetry/sdk-trace-base';
 
 export const VCS_REVISION = 'vcs.ref.head.revision';
 export const VCS_BRANCH = 'vcs.ref.head.name';
@@ -80,6 +79,15 @@ export function normalizeRepositoryUrl(raw: unknown): string | undefined {
     return undefined;
   }
   return `https://${host.toLowerCase()}/${path}`;
+}
+
+/** Span attributes whose repository URL, if any, is safe to export. */
+export function withoutRepositoryCredentials(attributes: Attributes): Attributes {
+  const repository = attributes[VCS_REPOSITORY];
+  const safe = normalizeRepositoryUrl(repository);
+  if (repository === safe) return attributes;
+  const { [VCS_REPOSITORY]: _unsafe, ...rest } = attributes;
+  return safe ? { ...rest, [VCS_REPOSITORY]: safe } : rest;
 }
 
 function markerSet(env: Env, name: string): boolean {
@@ -357,11 +365,12 @@ function isTracked(gitDir: string, path: string): boolean {
 interface Checkout {
   root: string;
   attributes: VcsAttributes;
+  sourcePath: string;
   tracksSource: boolean;
 }
 
 /** The repository holding `sourceFile`, read from `.git` files without a git binary. */
-function readCheckout(sourceFile: string | undefined): Checkout | undefined {
+export function readCheckout(sourceFile: string | undefined): Checkout | undefined {
   if (!sourceFile) return undefined;
   try {
     const path = realpathSync(sourceFile);
@@ -379,17 +388,19 @@ function readCheckout(sourceFile: string | undefined): Checkout | undefined {
       sha = validSha(head);
     }
     if (!sha) return undefined;
+    const sourcePath = relative(found.root, path).split(sep).join('/');
     return {
       root: found.root,
       attributes: attributes(sha, 'git', branch, originUrl(common)),
-      tracksSource: isTracked(found.gitDir, relative(found.root, path).split(sep).join('/')),
+      sourcePath,
+      tracksSource: isTracked(found.gitDir, sourcePath),
     };
   } catch {
     return undefined;
   }
 }
 
-function autoDetectEnabled(env: Env): boolean {
+export function autoDetectEnabled(env: Env): boolean {
   return !['0', 'false', 'no'].includes((env.NEATLOGS_VCS_DETECT ?? '').trim().toLowerCase());
 }
 
@@ -478,19 +489,6 @@ export class CommitIdentity {
         : new Resource(next);
     if (!resource.asyncAttributesPending) this.resources.set(resource, applied);
     return applied;
-  }
-
-  /** `span` as it may be exported, whichever provider's resource it carries. */
-  exportable(span: ReadableSpan): ReadableSpan {
-    const resource = this.applyTo(span.resource);
-    const repository = span.attributes[VCS_REPOSITORY];
-    const safe = normalizeRepositoryUrl(repository);
-    if (resource === span.resource && repository === safe) return span;
-    const { [VCS_REPOSITORY]: _unsafe, ...rest } = span.attributes;
-    return Object.create(span, {
-      resource: { value: resource, enumerable: true },
-      attributes: { value: safe ? { ...rest, [VCS_REPOSITORY]: safe } : rest, enumerable: true },
-    }) as ReadableSpan;
   }
 
   /**
