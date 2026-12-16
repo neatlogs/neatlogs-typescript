@@ -35,6 +35,7 @@ import {
 import {
   addReleaseResourceAttributes,
   addVerificationMarkerResourceAttribute,
+  resolveRelease,
 } from "./core/resource.js";
 import { spanLimitsForCaptureEverything } from "./constants.js";
 import { getRegisteredClients } from "./core/client-registry.js";
@@ -171,6 +172,7 @@ const INIT_OPTION_KEYS = new Set<keyof InitOptions>([
   "workflowName",
   "userId",
   "tags",
+  "release",
   "metadata",
   "debug",
   "disableExport",
@@ -354,6 +356,7 @@ function initIdentity(options: InitOptions): InitIdentity {
     workflowName: _resolveWorkflowName(options.workflowName),
     userId: options.userId ?? null,
     tags: options.tags ?? [],
+    release: resolveRelease(options.release) ?? null,
     metadata: options.metadata ?? {},
     debug: options.debug ?? false,
     disableExport:

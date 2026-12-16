@@ -6,6 +6,13 @@ import { fileURLToPath } from 'node:url';
 const FRAME = /^\s*at (?:(.*?) \()?((?:file:\/\/|\/|[A-Za-z]:[\\/]).*?):(\d+):\d+\)?$/;
 const MAX_FRAMES = 64;
 
+/** NEATLOGS_CAPTURE_CODE_LOCATION=false turns source locations off on every span. */
+export function codeLocationCaptureEnabled(): boolean {
+  return !['0', 'false', 'no'].includes(
+    (process.env.NEATLOGS_CAPTURE_CODE_LOCATION ?? '').trim().toLowerCase(),
+  );
+}
+
 /** Omit the home-directory prefix from user source paths. */
 export function codeFilePath(filename: string): string {
   const fromHome = relative(homedir(), filename);

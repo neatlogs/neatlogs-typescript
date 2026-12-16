@@ -25,6 +25,7 @@ import { homedir } from 'node:os';
 import { isAbsolute, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { PromptContext, UserPromptContext, PromptTemplate, UserPromptTemplate } from '../prompt/template.js';
+import { codeLocationCaptureEnabled } from './code-location.js';
 import { registerMask } from './mask.js';
 import { applyEndUserAttributes } from './end-user.js';
 import { applySessionAttributes } from './session.js';
@@ -124,6 +125,7 @@ function assertNoHttpSpanKind(
 // ---------------------------------------------------------------------------
 
 function captureTraceCodeLocation(): Record<string, string | number> {
+  if (!codeLocationCaptureEnabled()) return {};
   // Limit the stack to frames above the public API. A host can customize
   // Error.prepareStackTrace, so source capture must remain best-effort.
   try {

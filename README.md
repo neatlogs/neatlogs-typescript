@@ -725,10 +725,12 @@ await streamText({
 
 Every trace records which commit of your repository produced it (`vcs.ref.head.revision`,
 `vcs.ref.head.name`, `vcs.repository.url.full`). The SDK takes the first of: `release` /
-`NEATLOGS_RELEASE` when it is a full commit SHA, `OTEL_RESOURCE_ATTRIBUTES`, your host's or CI's
-commit variable (Vercel, Netlify, Render, Railway, Heroku, GitHub Actions, GitLab CI, AWS
-CodeBuild and others), then the `.git` folder above the working directory. Credentials in
-repository URLs are never sent. Container images usually ship without `.git`, so pass the commit
+`NEATLOGS_RELEASE` when it is a full commit SHA, `vcs.*` values in `OTEL_RESOURCE_ATTRIBUTES`, the
+`.git` checkout your code runs from, then your host's or CI's commit variable (Vercel, Netlify,
+Render, Railway, Heroku, GitHub Actions, GitLab CI, AWS CodeBuild and others). Credentials in
+repository URLs are never sent. `neatlogs.vcs.dirty` is set when uncommitted changes were seen at
+startup; its absence does not mean the checkout was clean. With your own `tracerProvider`, set these
+attributes on its resource yourself. Container images usually ship without `.git`, so pass the commit
 at build time (`docker build --build-arg GIT_SHA=$(git rev-parse HEAD)` with
 `ENV NEATLOGS_RELEASE=$GIT_SHA`).
 

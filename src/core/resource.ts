@@ -35,12 +35,17 @@ export function addVerificationMarkerResourceAttribute(
 }
 
 
+/** The `release` option, else NEATLOGS_RELEASE. */
+export function resolveRelease(release: string | undefined): string | undefined {
+  return (release ?? process.env.NEATLOGS_RELEASE ?? '').trim().slice(0, 1024) || undefined;
+}
+
 /** The release label and the running commit of the application's repository. */
 export function addReleaseResourceAttributes(
   attributes: Record<string, string | number | boolean>,
-  release: string | undefined = process.env.NEATLOGS_RELEASE,
+  release: string | undefined,
 ): void {
-  const label = typeof release === 'string' ? release.trim() : '';
-  if (label) attributes['neatlogs.provenance.release'] = label.slice(0, 1024);
-  Object.assign(attributes, detectVcs(label || undefined));
+  const label = resolveRelease(release);
+  if (label) attributes['neatlogs.provenance.release'] = label;
+  Object.assign(attributes, detectVcs(label));
 }

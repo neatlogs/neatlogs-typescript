@@ -2,14 +2,14 @@
  * Which commit of the application's own repository this process is running.
  *
  * Sources, first match wins: an explicit `release` that is a full commit SHA
- * (`init({ release })` / `NEATLOGS_RELEASE`), `OTEL_RESOURCE_ATTRIBUTES`, a
- * hosting or CI platform's commit variable (trusted only when that platform's
- * own marker variable is set), then the `.git` directory above the working
- * directory. Values go on the OTel resource under the `vcs.*` names.
+ * (`init({ release })` / `NEATLOGS_RELEASE`), `OTEL_RESOURCE_ATTRIBUTES`, the
+ * checkout the code runs from, then a hosting or CI platform's commit variable
+ * (trusted only when that platform's own marker variable is set). Branch and
+ * repository are only combined with a commit they belong to.
  */
 import { execFile } from 'node:child_process';
-import { readFileSync, statSync } from 'node:fs';
-import { dirname, join, normalize, resolve } from 'node:path';
+import { readFileSync, realpathSync, statSync } from 'node:fs';
+import { dirname, join, normalize, resolve, sep } from 'node:path';
 
 export const VCS_REVISION = 'vcs.ref.head.revision';
 export const VCS_BRANCH = 'vcs.ref.head.name';
@@ -25,7 +25,7 @@ const SCP_REMOTE = /^(?:[^@/\s]+@)?([A-Za-z0-9.-]+):(?!\/\/)(\S+)$/;
 const MAX_FILE_BYTES = 1 << 20;
 const DIRTY_TIMEOUT_MS = 2000;
 
-const dirtyChecks = new Map<string, boolean | undefined>();
+const dirtyChecks = new Map<string, { changed: boolean }>();
 
 export function validSha(value: unknown): string | undefined {
   if (typeof value !== 'string') return undefined;
@@ -96,19 +96,6 @@ function readSmall(path: string): string | undefined {
   }
 }
 
-function githubActions(env: Env): { sha?: string; branch?: string } {
-  // On pull_request events GITHUB_SHA is a temporary merge commit: use the PR head.
-  if ((env.GITHUB_EVENT_NAME ?? '').startsWith('pull_request') && env.GITHUB_EVENT_PATH) {
-    try {
-      const event = JSON.parse(readSmall(env.GITHUB_EVENT_PATH) ?? '');
-      return { sha: validSha(event?.pull_request?.head?.sha), branch: text(env.GITHUB_HEAD_REF) };
-    } catch {
-      // Fall back to the push variables below.
-    }
-  }
-  return { sha: env.GITHUB_SHA, branch: text(env.GITHUB_HEAD_REF) ?? text(env.GITHUB_REF_NAME) };
-}
-
 const VERCEL_HOSTS: Record<string, string> = {
   github: 'github.com',
   gitlab: 'gitlab.com',
@@ -175,8 +162,9 @@ const PLATFORMS: Platform[] = [
   {
     source: 'github_actions',
     markers: ['GITHUB_ACTIONS'],
-    commit: (env) => githubActions(env).sha,
-    branch: (env) => githubActions(env).branch,
+    // On pull requests this is the merge commit, which is what CI checks out.
+    commit: variable('GITHUB_SHA'),
+    branch: variable('GITHUB_REF_NAME'),
     repository: (env) => joinUrl(env.GITHUB_SERVER_URL, env.GITHUB_REPOSITORY),
   },
   // CI_REPOSITORY_URL embeds the job token; CI_PROJECT_URL does not.
@@ -256,7 +244,13 @@ function decodeComponent(value: string): string {
   }
 }
 
-function fromOtelResourceAttributes(env: Env): VcsAttributes | undefined {
+interface Declared {
+  revision?: string;
+  details: VcsAttributes;
+}
+
+/** `vcs.*` values the application set itself in OTEL_RESOURCE_ATTRIBUTES. */
+function declaredAttributes(env: Env): Declared {
   const values: Record<string, string> = {};
   for (const entry of (env.OTEL_RESOURCE_ATTRIBUTES ?? '').split(',')) {
     const separator = entry.indexOf('=');
@@ -265,9 +259,15 @@ function fromOtelResourceAttributes(env: Env): VcsAttributes | undefined {
       entry.slice(separator + 1).trim(),
     );
   }
-  const sha = validSha(values[VCS_REVISION]) ?? validSha(values['vcs.repository.ref.revision']);
-  if (!sha) return undefined;
-  return attributes(sha, 'otel', text(values[VCS_BRANCH]), normalizeRepositoryUrl(values[VCS_REPOSITORY]));
+  const details: VcsAttributes = {};
+  const branch = text(values[VCS_BRANCH]);
+  const repository = normalizeRepositoryUrl(values[VCS_REPOSITORY]);
+  if (branch) details[VCS_BRANCH] = branch;
+  if (repository) details[VCS_REPOSITORY] = repository;
+  return {
+    revision: text(values[VCS_REVISION]) ?? text(values['vcs.repository.ref.revision']),
+    details,
+  };
 }
 
 function findGitDir(start: string): { root: string; gitDir: string } | undefined {
@@ -353,35 +353,56 @@ function autoDetectEnabled(env: Env): boolean {
   return !['0', 'false', 'no'].includes((env.NEATLOGS_VCS_DETECT ?? '').trim().toLowerCase());
 }
 
-/** Resource attributes for the running commit; empty when none is found. */
+/** The entry script's folder when it is the application's, else the working directory. */
+function checkoutStart(): string {
+  try {
+    const entry = process.argv[1] ? realpathSync(process.argv[1]) : '';
+    if (entry && !entry.includes(`${sep}node_modules${sep}`)) return dirname(entry);
+  } catch {
+    // `node -e`, a REPL or a removed file: fall back to the working directory.
+  }
+  return process.cwd();
+}
+
+/** `vcs.*` resource attributes for the running commit; empty when none is found. */
 export function detectVcs(
   release?: string,
   options: { env?: Env; cwd?: string } = {},
 ): VcsAttributes {
   const env = options.env ?? process.env;
+  const declared = declaredAttributes(env);
   try {
     const explicit = validSha(release);
+    const declaredSha = validSha(declared.revision);
     const auto = autoDetectEnabled(env);
-    const local = auto ? readLocalGit(options.cwd) : undefined;
-    const found = explicit
+    const local = auto ? readLocalGit(options.cwd ?? checkoutStart()) : undefined;
+    const platform = auto ? fromPlatform(env) : undefined;
+    const found: VcsAttributes | undefined = explicit
       ? attributes(explicit, 'release')
-      : auto
-        ? fromOtelResourceAttributes(env) ?? fromPlatform(env) ?? local
-        : undefined;
-    if (!found) return {};
+      : declaredSha
+        ? attributes(declaredSha, 'otel')
+        : local ?? platform;
+    if (!found) return declared.details;
+
+    const sha = found[VCS_REVISION];
     const result: VcsAttributes = {};
     for (const [key, value] of Object.entries(found)) {
       if (!key.startsWith('_')) result[key] = value;
     }
-    if (local && local[VCS_REVISION] === result[VCS_REVISION]) {
+    const donors: VcsAttributes[] = sha.startsWith((declared.revision ?? '').toLowerCase())
+      ? [declared.details]
+      : [];
+    if (local?.[VCS_REVISION] === sha) donors.push(local);
+    if (platform?.[VCS_REVISION] === sha) donors.push(platform);
+    for (const donor of donors) {
       for (const key of [VCS_BRANCH, VCS_REPOSITORY]) {
-        if (!(key in result) && local[key]) result[key] = local[key];
+        if (!(key in result) && donor[key]) result[key] = donor[key];
       }
-      startDirtyCheck(local._root, result[VCS_REVISION]);
     }
+    if (local?.[VCS_REVISION] === sha) startDirtyCheck(local._root, sha);
     return result;
   } catch {
-    return {};
+    return declared.details;
   }
 }
 
@@ -396,9 +417,8 @@ function gitEnv(): NodeJS.ProcessEnv {
 }
 
 function startDirtyCheck(root: string, sha: string): void {
-  const key = `${root}\0${sha}`;
-  if (dirtyChecks.has(key)) return;
-  dirtyChecks.set(key, undefined);
+  const check = { changed: false };
+  dirtyChecks.set(sha, check);
   try {
     const child = execFile(
       'git',
@@ -407,22 +427,23 @@ function startDirtyCheck(root: string, sha: string): void {
       (error, stdout) => {
         if (error) return;
         const lines = String(stdout).split('\n');
-        if (!lines.includes(`# branch.oid ${sha}`)) return;
-        dirtyChecks.set(key, lines.some((line) => line !== '' && !line.startsWith('#')));
+        check.changed =
+          lines.includes(`# branch.oid ${sha}`) &&
+          lines.some((line) => line !== '' && !line.startsWith('#'));
       },
     );
     // Never keep the process alive for this check.
+    child.on('error', () => {});
     child.unref();
   } catch {
     // git is not installed; leave the flag unknown.
   }
 }
 
-/** Whether the work tree at `sha` had uncommitted changes; undefined if unknown. */
-export function vcsDirty(sha: unknown): boolean | undefined {
-  if (typeof sha !== 'string' || !sha) return undefined;
-  for (const [key, value] of dirtyChecks) {
-    if (value !== undefined && key.endsWith(`\0${sha}`)) return value;
-  }
-  return undefined;
+/**
+ * True once uncommitted changes were seen at startup. False means "not known",
+ * never "clean": the check skips untracked files and does not see later edits.
+ */
+export function vcsKnownDirty(sha: unknown): boolean {
+  return typeof sha === 'string' && dirtyChecks.get(sha)?.changed === true;
 }

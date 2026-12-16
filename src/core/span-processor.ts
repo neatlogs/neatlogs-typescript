@@ -40,8 +40,8 @@ import { setMediaCaptureAvailability } from './media.js';
 import { isHttpSpan } from './http-span.js';
 import { captureSpanStarted, captureSpanEnded } from '../dataset/capture-scope.js';
 import { stampReplaySpan } from '../replay/session.js';
-import { userCallSite } from './code-location.js';
-import { VCS_DIRTY, VCS_REVISION, vcsDirty } from './vcs.js';
+import { codeLocationCaptureEnabled, userCallSite } from './code-location.js';
+import { VCS_DIRTY, VCS_REVISION, vcsKnownDirty } from './vcs.js';
 
 const logger = getLogger();
 
@@ -234,8 +234,7 @@ function applyCallSite(span: SdkSpan, scopeName: string): void {
 
 function applyVcsDirty(span: SdkSpan): void {
   try {
-    const dirty = vcsDirty(span.resource?.attributes?.[VCS_REVISION]);
-    if (dirty !== undefined) span.setAttribute(VCS_DIRTY, dirty);
+    if (vcsKnownDirty(span.resource?.attributes?.[VCS_REVISION])) span.setAttribute(VCS_DIRTY, true);
   } catch {
     // The flag is optional.
   }
@@ -295,9 +294,7 @@ export class NeatlogsSpanProcessor implements SpanProcessor {
       spansExported: 0,
     };
 
-    this._captureCodeLocation = !['0', 'false', 'no'].includes(
-      (process.env.NEATLOGS_CAPTURE_CODE_LOCATION ?? '').trim().toLowerCase(),
-    );
+    this._captureCodeLocation = codeLocationCaptureEnabled();
     this._retrieversToSuppress = new Set<string>();
     this._activeSpans = new Map<string, SdkSpan>();
     this._closingReason = null;
@@ -380,7 +377,7 @@ export class NeatlogsSpanProcessor implements SpanProcessor {
       }
       if (sdkOwned && !isCompletionMarker) {
         if (this._captureCodeLocation) applyCallSite(span, scopeName);
-        if (!span.parentSpanId) applyVcsDirty(span);
+        applyVcsDirty(span);
       }
 
       // Stamp request-scoped identity (identify()) onto ANY root span as a
