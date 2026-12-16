@@ -32,7 +32,13 @@ import {
   CompletionMarkerSpanProcessor,
   NeatlogsSpanProcessor,
 } from "./core/span-processor.js";
-import { addVerificationMarkerResourceAttribute } from "./core/resource.js";
+import {
+  addReleaseResourceAttributes,
+  addVerificationMarkerResourceAttribute,
+  resolveRelease,
+} from "./core/resource.js";
+import { applicationSourceFile } from "./core/code-location.js";
+import { CommitIdentity } from "./core/vcs.js";
 import { spanLimitsForCaptureEverything } from "./constants.js";
 import { getRegisteredClients } from "./core/client-registry.js";
 import { registerCaptureProvider } from './dataset/capture-scope.js';
@@ -168,6 +174,7 @@ const INIT_OPTION_KEYS = new Set<keyof InitOptions>([
   "workflowName",
   "userId",
   "tags",
+  "release",
   "metadata",
   "debug",
   "disableExport",
@@ -351,6 +358,7 @@ function initIdentity(options: InitOptions): InitIdentity {
     workflowName: _resolveWorkflowName(options.workflowName),
     userId: options.userId ?? null,
     tags: options.tags ?? [],
+    release: resolveRelease(options.release) ?? null,
     metadata: options.metadata ?? {},
     debug: options.debug ?? false,
     disableExport:
@@ -426,6 +434,11 @@ function conflictingInit(): Promise<void> {
  * across concurrent callers and future asynchronous transports.
  */
 export function init(options: InitOptions = {}): Promise<void> {
+  // Only this synchronous call still has the application on its stack.
+  return startInit(options, applicationSourceFile());
+}
+
+function startInit(options: InitOptions, sourceFile: string | undefined): Promise<void> {
   let identity: InitIdentity;
   try {
     validateInitOptions(options);
@@ -440,7 +453,7 @@ export function init(options: InitOptions = {}): Promise<void> {
       : conflictingInit();
   }
   if (_lifecycleState === "closing" && _shutdownPromise) {
-    return _shutdownPromise.then(() => init(options));
+    return _shutdownPromise.then(() => startInit(options, sourceFile));
   }
   if (_lifecycleState === "running" || _initialized) {
     if (sameInitIdentity(_initIdentity, identity)) {
@@ -452,7 +465,7 @@ export function init(options: InitOptions = {}): Promise<void> {
 
   _lifecycleState = "initializing";
   _initIdentity = identity;
-  const current = Promise.resolve().then(() => _performInit(options));
+  const current = Promise.resolve().then(() => _performInit(options, sourceFile));
   _initPromise = current;
   void current.then(
     () => {
@@ -471,7 +484,10 @@ export function init(options: InitOptions = {}): Promise<void> {
   return current;
 }
 
-async function _performInit(options: InitOptions): Promise<void> {
+async function _performInit(
+  options: InitOptions,
+  sourceFile: string | undefined,
+): Promise<void> {
   useCompatibleProtobufWriter();
   // A new runtime must not diagnose envelopes from a previous initialization.
   clearDoctorCapture();
@@ -553,9 +569,14 @@ async function _performInit(options: InitOptions): Promise<void> {
   // 9. Build OTel Resource
   const resourceAttrs: Record<string, string | number | boolean> = {
     [ATTR_SERVICE_NAME]: options.workflowName || "neatlogs-app",
-    "service.version": __version__,
+    "neatlogs.sdk.version": __version__,
     "neatlogs.workflow_name": resolvedWorkflowName,
   };
+  const commitIdentity = new CommitIdentity({
+    release: resolveRelease(options.release),
+    sourceFile,
+  });
+  addReleaseResourceAttributes(resourceAttrs, options.release, commitIdentity);
   if (options.doctorProbe) {
     resourceAttrs['neatlogs.doctor'] = true;
     resourceAttrs['neatlogs.doctor.version'] = 'v1';
@@ -609,6 +630,7 @@ async function _performInit(options: InitOptions): Promise<void> {
     ownAllSpans: _ownsTracerProvider,
     mediaUploadsAvailable: uploadAuthority.available,
     mediaUploadsUnavailableReason: uploadAuthority.unavailableReason,
+    commitIdentity,
   });
   provider.addSpanProcessor(_spanProcessor);
 
@@ -651,6 +673,7 @@ async function _performInit(options: InitOptions): Promise<void> {
       _deliveryDiagnostics,
       uploadAuthority,
       options.diagnosticCapture ? capturePreparedSpans : undefined,
+      commitIdentity,
     );
 
     const batchSize = options.batchSize ?? 100;

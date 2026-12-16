@@ -354,15 +354,17 @@ describe('init() edge cases', () => {
     expect(config._apiKey).toBe('trimmed-key');
   });
 
-  it('includes service.version in resource attributes', async () => {
+  it('reports the SDK version without claiming the application version', async () => {
     const { Resource } = await import('@opentelemetry/resources');
+    const { __version__ } = await import('../../src/version.js');
     (Resource as any).mockClear();
 
     await init({ apiKey: 'test-key', disableExport: true });
 
     const resourceCall = (Resource as any).mock.calls[0][0];
-    expect(resourceCall['service.version']).toBeDefined();
-    expect(typeof resourceCall['service.version']).toBe('string');
+    expect(resourceCall['neatlogs.sdk.version']).toBe(__version__);
+    // service.version belongs to the customer's application.
+    expect(resourceCall).not.toHaveProperty('service.version');
   });
 
   it('includes neatlogs.workflow_name in resource attributes', async () => {
