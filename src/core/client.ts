@@ -41,7 +41,10 @@ import { runWithFreshNeatlogsContext } from "./provider.js";
 import {
   addReleaseResourceAttributes,
   addVerificationMarkerResourceAttribute,
+  resolveRelease,
 } from "./resource.js";
+import { applicationSourceFile } from "./code-location.js";
+import { CommitIdentity } from "./vcs.js";
 import {
   CompletionMarkerSpanProcessor,
   NeatlogsSpanProcessor,
@@ -182,7 +185,11 @@ export class Client {
     if (options.tags?.length) {
       resourceAttributes["neatlogs.tags"] = options.tags.join(",");
     }
-    addReleaseResourceAttributes(resourceAttributes, options.release);
+    const commitIdentity = new CommitIdentity({
+      release: resolveRelease(options.release),
+      sourceFile: applicationSourceFile(),
+    });
+    addReleaseResourceAttributes(resourceAttributes, options.release, commitIdentity);
     addVerificationMarkerResourceAttribute(resourceAttributes);
     const resource = new Resource(resourceAttributes);
 
@@ -216,6 +223,7 @@ export class Client {
       mediaUploadsAvailable: uploadAuthority.available,
       mediaUploadsUnavailableReason: uploadAuthority.unavailableReason,
       mediaOwner: this,
+      commitIdentity,
     });
     this.tracerProvider.addSpanProcessor(this.spanProcessor);
     this.completionProcessor = null;
@@ -238,6 +246,8 @@ export class Client {
         ),
         this.diagnostics,
         uploadAuthority,
+        undefined,
+        commitIdentity,
       );
       const batchSize = options.batchSize ?? 100;
       this.tracerProvider.addSpanProcessor(

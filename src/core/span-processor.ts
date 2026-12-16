@@ -41,7 +41,7 @@ import { isHttpSpan } from './http-span.js';
 import { captureSpanStarted, captureSpanEnded } from '../dataset/capture-scope.js';
 import { stampReplaySpan } from '../replay/session.js';
 import { codeLocationCaptureEnabled, userCallSite } from './code-location.js';
-import { VCS_DIRTY, VCS_REVISION, vcsKnownDirty } from './vcs.js';
+import { VCS_DIRTY, type CommitIdentity } from './vcs.js';
 
 const logger = getLogger();
 
@@ -210,6 +210,7 @@ export interface NeatlogsSpanProcessorOptions {
   mediaUploadsAvailable?: boolean;
   mediaUploadsUnavailableReason?: string;
   mediaOwner?: object;
+  commitIdentity?: CommitIdentity;
 }
 
 // ────────────────────────────────────────────────────────
@@ -232,9 +233,9 @@ function applyCallSite(span: SdkSpan, scopeName: string): void {
   }
 }
 
-function applyVcsDirty(span: SdkSpan): void {
+function applyVcsDirty(span: SdkSpan, commitIdentity: CommitIdentity | undefined): void {
   try {
-    if (vcsKnownDirty(span.resource?.attributes?.[VCS_REVISION])) span.setAttribute(VCS_DIRTY, true);
+    if (commitIdentity?.hasChanges(span.resource)) span.setAttribute(VCS_DIRTY, true);
   } catch {
     // The flag is optional.
   }
@@ -249,6 +250,7 @@ export class NeatlogsSpanProcessor implements SpanProcessor {
   private readonly mediaUploadsAvailable: boolean;
   private readonly mediaUploadsUnavailableReason: string;
   private readonly mediaOwner: object | undefined;
+  private readonly commitIdentity: CommitIdentity | undefined;
 
   private perfStats: PerfStats;
   private _retrieversToSuppress: Set<string>;
@@ -274,6 +276,7 @@ export class NeatlogsSpanProcessor implements SpanProcessor {
     this.mediaUploadsUnavailableReason =
       opts.mediaUploadsUnavailableReason ?? 'telemetry_uploads_disabled';
     this.mediaOwner = opts.mediaOwner;
+    this.commitIdentity = opts.commitIdentity;
 
     this.unifiedProcessor = new UnifiedAttributeProcessor(
       opts.mapper ?? new AttributeMapper(),
@@ -377,7 +380,7 @@ export class NeatlogsSpanProcessor implements SpanProcessor {
       }
       if (sdkOwned && !isCompletionMarker) {
         if (this._captureCodeLocation) applyCallSite(span, scopeName);
-        applyVcsDirty(span);
+        applyVcsDirty(span, this.commitIdentity);
       }
 
       // Stamp request-scoped identity (identify()) onto ANY root span as a

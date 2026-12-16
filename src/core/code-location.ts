@@ -51,27 +51,25 @@ function isUserFile(file: string): boolean {
   return !file.includes(`${sep}node_modules${sep}`) && !(sdkDir && file.startsWith(sdkDir));
 }
 
-/** `neatlogs.code.*` attributes of the nearest application frame on the stack. */
-export function userCallSite(): Record<string, string | number> | undefined {
+interface Frame {
+  file: string;
+  line: number;
+  functionName?: string;
+}
+
+function applicationFrame(): Frame | undefined {
   const previousLimit = Error.stackTraceLimit;
   try {
     Error.stackTraceLimit = MAX_FRAMES;
     const holder: { stack?: string } = {};
-    Error.captureStackTrace(holder, userCallSite);
+    Error.captureStackTrace(holder, applicationFrame);
     if (typeof holder.stack !== 'string') return undefined;
     for (const line of holder.stack.split('\n').slice(1)) {
       const match = FRAME.exec(line);
       if (!match) continue;
       const file = frameFile(match[2]);
       if (!isUserFile(file)) continue;
-      const path = codeFilePath(file);
-      const functionName = match[1]?.replace(/^(?:async|new) /, '');
-      return {
-        'neatlogs.code.file.path': path,
-        'neatlogs.code.line.number': Number(match[3]),
-        ...(functionName ? { 'neatlogs.code.function.name': functionName } : {}),
-        'neatlogs.code.namespace': path.replace(/\.[^./\\]+$/, ''),
-      };
+      return { file, line: Number(match[3]), functionName: match[1]?.replace(/^(?:async|new) /, '') };
     }
     return undefined;
   } catch {
@@ -79,4 +77,22 @@ export function userCallSite(): Record<string, string | number> | undefined {
   } finally {
     Error.stackTraceLimit = previousLimit;
   }
+}
+
+/** Absolute path of the nearest application file on the stack. */
+export function applicationSourceFile(): string | undefined {
+  return applicationFrame()?.file;
+}
+
+/** `neatlogs.code.*` attributes of the nearest application frame on the stack. */
+export function userCallSite(): Record<string, string | number> | undefined {
+  const frame = applicationFrame();
+  if (!frame) return undefined;
+  const path = codeFilePath(frame.file);
+  return {
+    'neatlogs.code.file.path': path,
+    'neatlogs.code.line.number': frame.line,
+    ...(frame.functionName ? { 'neatlogs.code.function.name': frame.functionName } : {}),
+    'neatlogs.code.namespace': path.replace(/\.[^./\\]+$/, ''),
+  };
 }

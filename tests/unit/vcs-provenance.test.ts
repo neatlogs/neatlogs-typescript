@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import vm from 'node:vm';
 
 import type { Tracer } from '@opentelemetry/api';
@@ -11,57 +11,91 @@ import {
   InMemorySpanExporter,
   SimpleSpanProcessor,
 } from '@opentelemetry/sdk-trace-base';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { Client } from '../../src/core/client.js';
 import { trace } from '../../src/core/context.js';
+import { FilteringExporter } from '../../src/core/filtering-exporter.js';
+import { OTLPTraceExporter } from '../../src/core/otlp-trace-exporter.js';
 import { NeatlogsSpanProcessor } from '../../src/core/span-processor.js';
-import { getTracerProvider, init, shutdown } from '../../src/init.js';
+import { flush, getTracerProvider, init, shutdown } from '../../src/init.js';
 import {
+  CommitIdentity,
   VCS_BRANCH,
   VCS_DIRTY,
   VCS_REPOSITORY,
   VCS_REVISION,
   VCS_SOURCE,
-  detectVcs,
   normalizeRepositoryUrl,
   validSha,
-  vcsKnownDirty,
 } from '../../src/core/vcs.js';
 
 const SHA = '0123456789abcdef0123456789abcdef01234567';
 const OTHER_SHA = 'fedcba9876543210fedcba9876543210fedcba98';
+const SECRET_URL = 'https://user:tok_secret@github.com/acme/agent.git';
+const CLEAN_URL = 'https://github.com/acme/agent';
 
 function tempDir(): string {
-  return mkdtempSync(join(tmpdir(), 'neatlogs-vcs-'));
+  return realpathSync(mkdtempSync(join(tmpdir(), 'neatlogs-vcs-')));
 }
 
+function write(path: string, content: string | Buffer = ''): string {
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, content);
+  return path;
+}
+
+function gitIndex(...names: string[]): Buffer {
+  const header = Buffer.alloc(12);
+  header.write('DIRC');
+  header.writeUInt32BE(2, 4);
+  header.writeUInt32BE(names.length, 8);
+  const entries = names.map((name) => {
+    const size = 62 + Buffer.byteLength(name);
+    const entry = Buffer.alloc(size + 8 - (size % 8));
+    entry.writeUInt16BE(Math.min(Buffer.byteLength(name), 0xfff), 60);
+    entry.write(name, 62);
+    return entry;
+  });
+  return Buffer.concat([header, ...entries, Buffer.alloc(20)]);
+}
+
+/** A repository written by hand, with an empty file per tracked name. */
 function fakeRepo(
   root: string,
-  options: { head?: string; refs?: Record<string, string>; packed?: Record<string, string>; origin?: string } = {},
+  options: { sha?: string; head?: string; packed?: boolean; origin?: string; tracked?: string[] } = {},
 ): string {
+  const { sha = SHA, tracked = ['agent.ts'] } = options;
   const gitDir = join(root, '.git');
-  mkdirSync(join(gitDir, 'refs', 'heads'), { recursive: true });
-  writeFileSync(join(gitDir, 'HEAD'), options.head ?? 'ref: refs/heads/main\n');
-  for (const [ref, sha] of Object.entries(options.refs ?? {})) {
-    writeFileSync(join(gitDir, ref), `${sha}\n`);
-  }
-  if (options.packed) {
-    writeFileSync(
-      join(gitDir, 'packed-refs'),
-      '# pack-refs with: peeled fully-peeled sorted\n' +
-        Object.entries(options.packed)
-          .map(([ref, sha]) => `${sha} ${ref}\n`)
-          .join(''),
-    );
-  }
+  write(join(gitDir, 'HEAD'), options.head ?? 'ref: refs/heads/main\n');
+  write(join(gitDir, 'index'), gitIndex(...tracked));
+  if (options.packed) write(join(gitDir, 'packed-refs'), `# pack-refs with: peeled\n${sha} refs/heads/main\n`);
+  else write(join(gitDir, 'refs', 'heads', 'main'), `${sha}\n`);
   if (options.origin) {
-    writeFileSync(
+    write(
       join(gitDir, 'config'),
       `[core]\n\tbare = false\n[remote "origin"]\n\turl = ${options.origin}\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n`,
     );
   }
+  for (const name of tracked) write(join(root, name));
   return gitDir;
 }
+
+function detect(
+  release?: string,
+  options: { env?: Record<string, string>; source?: string; declared?: Record<string, unknown> } = {},
+) {
+  const { env = {}, source, declared } = options;
+  return new CommitIdentity({ release, env, sourceFile: source }).attributes(declared);
+}
+
+const GITHUB = {
+  GITHUB_ACTIONS: 'true',
+  GITHUB_REF_NAME: '42/merge',
+  GITHUB_HEAD_REF: 'fix/retry',
+  GITHUB_SERVER_URL: 'https://github.com',
+  GITHUB_REPOSITORY: 'acme/agent',
+};
 
 describe('commit detection', () => {
   it.each([
@@ -86,31 +120,78 @@ describe('commit detection', () => {
   });
 
   it('trusts a platform commit only when its marker is set', () => {
-    const cwd = tempDir();
-    expect(detectVcs(undefined, { env: { VERCEL_GIT_COMMIT_SHA: SHA, GIT_COMMIT: OTHER_SHA }, cwd })).toEqual({});
+    const env = { VERCEL_GIT_COMMIT_SHA: SHA, GIT_COMMIT: OTHER_SHA };
+    expect(detect(undefined, { env })).toEqual({});
     expect(
-      detectVcs(undefined, {
-        cwd,
+      detect(undefined, {
         env: {
+          ...env,
           VERCEL: '1',
-          VERCEL_GIT_COMMIT_SHA: SHA,
           VERCEL_GIT_COMMIT_REF: 'main',
           VERCEL_GIT_PROVIDER: 'github',
           VERCEL_GIT_REPO_OWNER: 'acme',
           VERCEL_GIT_REPO_SLUG: 'agent',
         },
       }),
-    ).toEqual({
+    ).toEqual({ [VCS_REVISION]: SHA, [VCS_SOURCE]: 'vercel', [VCS_BRANCH]: 'main', [VCS_REPOSITORY]: CLEAN_URL });
+  });
+
+  it('never takes the working directory as evidence', () => {
+    const launchedFrom = tempDir();
+    fakeRepo(launchedFrom);
+    const source = write(join(tempDir(), 'agent.ts'));
+    const cwd = vi.spyOn(process, 'cwd').mockReturnValue(launchedFrom);
+    try {
+      expect(detect()).toEqual({});
+      expect(detect(undefined, { source })).toEqual({});
+    } finally {
+      cwd.mockRestore();
+    }
+  });
+
+  it('needs the checkout to track the file', () => {
+    const root = tempDir();
+    fakeRepo(root, { tracked: ['agent.ts', 'src/handlers.ts'] });
+    expect(detect(undefined, { source: join(root, 'src/handlers.ts') })[VCS_REVISION]).toBe(SHA);
+    for (const untracked of ['handlers.ts', 'dist/agent.js', 'node_modules/lib/index.js']) {
+      expect(detect(undefined, { source: write(join(root, untracked)) })).toEqual({});
+    }
+  });
+
+  it('names the merge commit that CI checked out', () => {
+    const root = tempDir();
+    fakeRepo(root, { head: `${SHA}\n` });
+    const env = { ...GITHUB, GITHUB_SHA: SHA };
+    const expected = {
       [VCS_REVISION]: SHA,
-      [VCS_SOURCE]: 'vercel',
+      [VCS_SOURCE]: 'git',
+      [VCS_BRANCH]: '42/merge',
+      [VCS_REPOSITORY]: CLEAN_URL,
+    };
+    expect(detect(undefined, { env, source: join(root, 'agent.ts') })).toEqual(expected);
+    // Built files are not tracked; the job's own checkout at that commit vouches for them.
+    const built = write(join(root, 'dist', 'agent.js'));
+    expect(detect(undefined, { env, source: built })).toEqual({ ...expected, [VCS_SOURCE]: 'github_actions' });
+  });
+
+  it('does not describe code from elsewhere with CI variables', () => {
+    const root = tempDir();
+    const env = { ...GITHUB, GITHUB_SHA: OTHER_SHA };
+    expect(detect(undefined, { env, source: write(join(root, 'installed.js')) })).toEqual({});
+    fakeRepo(root, { origin: 'git@github.com:fork/agent.git' });
+    expect(detect(undefined, { env, source: join(root, 'agent.ts') })).toEqual({
+      [VCS_REVISION]: SHA,
+      [VCS_SOURCE]: 'git',
       [VCS_BRANCH]: 'main',
-      [VCS_REPOSITORY]: 'https://github.com/acme/agent',
+      [VCS_REPOSITORY]: 'https://github.com/fork/agent',
     });
   });
 
   it('never takes the GitLab repository from the token-bearing URL', () => {
-    const found = detectVcs(undefined, {
-      cwd: tempDir(),
+    const root = tempDir();
+    fakeRepo(root);
+    const found = detect(undefined, {
+      source: write(join(root, 'dist', 'agent.js')),
       env: {
         GITLAB_CI: 'true',
         CI_COMMIT_SHA: SHA,
@@ -122,202 +203,200 @@ describe('commit detection', () => {
     expect(JSON.stringify(found)).not.toContain('secret');
   });
 
-  it('names the merge commit that ran on GitHub pull requests', () => {
-    const cwd = tempDir();
-    const event = join(cwd, 'event.json');
-    writeFileSync(event, JSON.stringify({ pull_request: { head: { sha: OTHER_SHA } } }));
-    expect(
-      detectVcs(undefined, {
-        cwd,
-        env: {
-          GITHUB_ACTIONS: 'true',
-          GITHUB_EVENT_NAME: 'pull_request',
-          GITHUB_EVENT_PATH: event,
-          GITHUB_SHA: SHA,
-          GITHUB_HEAD_REF: 'fix/retry',
-          GITHUB_REF_NAME: '42/merge',
-          GITHUB_SERVER_URL: 'https://github.com',
-          GITHUB_REPOSITORY: 'acme/agent',
-        },
-      }),
-    ).toEqual({
-      [VCS_REVISION]: SHA,
-      [VCS_SOURCE]: 'github_actions',
-      [VCS_BRANCH]: '42/merge',
-      [VCS_REPOSITORY]: 'https://github.com/acme/agent',
-    });
+  it('applies release, then declared values, then the checkout, then the platform', () => {
+    const root = tempDir();
+    const source = join(root, 'agent.ts');
+    const env: Record<string, string> = { RENDER: 'true', RENDER_GIT_COMMIT: 'b'.repeat(40) };
+    expect(detect(undefined, { env, source })[VCS_SOURCE]).toBe('render');
+
+    fakeRepo(root, { sha: 'a'.repeat(40) });
+    expect(detect(undefined, { env, source })[VCS_REVISION]).toBe('a'.repeat(40));
+
+    env.OTEL_RESOURCE_ATTRIBUTES = `${VCS_REVISION}=${'c'.repeat(40)},${VCS_REPOSITORY}=${CLEAN_URL}`;
+    const fromEnv = { [VCS_REVISION]: 'c'.repeat(40), [VCS_SOURCE]: 'otel', [VCS_REPOSITORY]: CLEAN_URL };
+    expect(detect(undefined, { env, source })).toEqual(fromEnv);
+    expect(detect('v2.4.0', { env, source })).toEqual(fromEnv);
+
+    const declared = { [VCS_REVISION]: 'd'.repeat(40) };
+    expect(detect(undefined, { env, source, declared })).toEqual({ ...declared, [VCS_SOURCE]: 'otel' });
+    expect(detect(SHA, { env, source, declared })).toEqual({ [VCS_REVISION]: SHA, [VCS_SOURCE]: 'release' });
   });
 
-  it('prefers the checkout to a CI variable for another commit and repository', () => {
-    const cwd = tempDir();
-    fakeRepo(cwd, { refs: { 'refs/heads/main': SHA }, origin: 'git@github.com:fork/agent.git' });
-    expect(
-      detectVcs(undefined, {
-        cwd,
-        env: {
-          GITHUB_ACTIONS: 'true',
-          GITHUB_SHA: OTHER_SHA,
-          GITHUB_SERVER_URL: 'https://github.com',
-          GITHUB_REPOSITORY: 'acme/workflows',
-        },
-      }),
-    ).toEqual({
-      [VCS_REVISION]: SHA,
-      [VCS_SOURCE]: 'git',
-      [VCS_BRANCH]: 'main',
-      [VCS_REPOSITORY]: 'https://github.com/fork/agent',
-    });
-  });
-
-  it('applies release, then OTEL_RESOURCE_ATTRIBUTES, then the checkout, then the platform', () => {
-    const cwd = tempDir();
-    const env: Record<string, string> = { CIRCLECI: 'true', CIRCLE_SHA1: 'b'.repeat(40) };
-    expect(detectVcs(undefined, { env, cwd })[VCS_SOURCE]).toBe('circleci');
-
-    fakeRepo(cwd, { refs: { 'refs/heads/main': 'a'.repeat(40) } });
-    expect(detectVcs(undefined, { env, cwd })[VCS_REVISION]).toBe('a'.repeat(40));
-
-    env.OTEL_RESOURCE_ATTRIBUTES = `vcs.ref.head.revision=${'c'.repeat(40)},vcs.repository.url.full=https://github.com/acme/agent`;
-    const declared = {
-      [VCS_REVISION]: 'c'.repeat(40),
-      [VCS_SOURCE]: 'otel',
-      [VCS_REPOSITORY]: 'https://github.com/acme/agent',
-    };
-    expect(detectVcs(undefined, { env, cwd })).toEqual(declared);
-    expect(detectVcs('v2.4.0', { env, cwd })).toEqual(declared);
-    // The declared repository belongs to another commit than the release.
-    expect(detectVcs(SHA, { env, cwd })).toEqual({ [VCS_REVISION]: SHA, [VCS_SOURCE]: 'release' });
-  });
-
-  it('completes a commit with a declared repository, without its credentials', () => {
-    const env = { OTEL_RESOURCE_ATTRIBUTES: 'vcs.repository.url.full=https://user:tok_secret@github.com/acme/agent.git' };
-    const cwd = tempDir();
-    expect(detectVcs(SHA, { env, cwd })).toEqual({
+  it('does not pair a repository with a commit it was not given for', () => {
+    expect(detect(SHA, { declared: { [VCS_REPOSITORY]: SECRET_URL, [VCS_BRANCH]: 'main' } })).toEqual({
       [VCS_REVISION]: SHA,
       [VCS_SOURCE]: 'release',
-      [VCS_REPOSITORY]: 'https://github.com/acme/agent',
     });
-    expect(detectVcs(undefined, { env, cwd })).toEqual({ [VCS_REPOSITORY]: 'https://github.com/acme/agent' });
+    // Declared for the same commit, or with no commit at all.
+    expect(detect(SHA, { declared: { [VCS_REVISION]: SHA, [VCS_REPOSITORY]: SECRET_URL } })[VCS_REPOSITORY]).toBe(
+      CLEAN_URL,
+    );
+    expect(detect(undefined, { declared: { [VCS_REPOSITORY]: SECRET_URL } })).toEqual({ [VCS_REPOSITORY]: CLEAN_URL });
   });
 
-  it('reads the checkout of the entry script, not of the working directory', () => {
-    const app = tempDir();
-    fakeRepo(app, { refs: { 'refs/heads/main': SHA } });
-    const entry = join(app, 'server.js');
-    writeFileSync(entry, '');
-    const library = join(app, 'node_modules', 'next', 'bin.js');
-    mkdirSync(join(app, 'node_modules', 'next'), { recursive: true });
-    writeFileSync(library, '');
-    const elsewhere = tempDir();
-    fakeRepo(elsewhere, { refs: { 'refs/heads/main': OTHER_SHA } });
-    const previousEntry = process.argv[1];
-    const cwd = vi.spyOn(process, 'cwd').mockReturnValue(elsewhere);
-    try {
-      process.argv[1] = entry;
-      expect(detectVcs(undefined, { env: {} })[VCS_REVISION]).toBe(SHA);
-      // A launcher such as `next start` says nothing about the application.
-      process.argv[1] = library;
-      expect(detectVcs(undefined, { env: {} })[VCS_REVISION]).toBe(OTHER_SHA);
-    } finally {
-      process.argv[1] = previousEntry;
-      cwd.mockRestore();
-    }
+  it('borrows the repository only from a checkout at the same commit', () => {
+    const root = tempDir();
+    fakeRepo(root, { origin: 'git@github.com:acme/agent.git' });
+    const source = join(root, 'agent.ts');
+    expect(detect(SHA, { source })[VCS_REPOSITORY]).toBe(CLEAN_URL);
+    expect(detect(OTHER_SHA, { source })).toEqual({ [VCS_REVISION]: OTHER_SHA, [VCS_SOURCE]: 'release' });
   });
 
   it('can turn off auto-detection while an explicit commit still applies', () => {
-    const cwd = tempDir();
-    fakeRepo(cwd, { refs: { 'refs/heads/main': 'a'.repeat(40) } });
-    const env = { NEATLOGS_VCS_DETECT: 'false' };
-    expect(detectVcs(undefined, { env, cwd })).toEqual({});
-    expect(detectVcs(SHA, { env, cwd })[VCS_SOURCE]).toBe('release');
+    const root = tempDir();
+    fakeRepo(root);
+    const options = { env: { NEATLOGS_VCS_DETECT: 'false' }, source: join(root, 'agent.ts') };
+    expect(detect(undefined, options)).toEqual({});
+    expect(detect(SHA, options)).toEqual({ [VCS_REVISION]: SHA, [VCS_SOURCE]: 'release' });
   });
 
-  it('reads packed refs and the origin from a parent directory without git', () => {
+  it('reads packed refs and the origin without a git binary', () => {
     const root = tempDir();
-    fakeRepo(root, {
-      packed: { 'refs/heads/main': SHA },
-      origin: 'https://x-access-token:ghs_secret@github.com/acme/agent.git',
-    });
-    const nested = join(root, 'src', 'agent');
-    mkdirSync(nested, { recursive: true });
-    expect(detectVcs(undefined, { env: {}, cwd: nested })).toEqual({
+    fakeRepo(root, { packed: true, origin: SECRET_URL, tracked: ['src/agent/main.ts'] });
+    expect(detect(undefined, { source: join(root, 'src/agent/main.ts') })).toEqual({
       [VCS_REVISION]: SHA,
       [VCS_SOURCE]: 'git',
       [VCS_BRANCH]: 'main',
-      [VCS_REPOSITORY]: 'https://github.com/acme/agent',
+      [VCS_REPOSITORY]: CLEAN_URL,
     });
   });
 
   it('reads a linked worktree and a detached HEAD', () => {
     const root = tempDir();
-    const main = join(root, 'main');
-    mkdirSync(main);
-    const gitDir = fakeRepo(main, { head: `${SHA}\n`, origin: 'git@github.com:acme/agent.git' });
-    expect(detectVcs(undefined, { env: {}, cwd: main })[VCS_REVISION]).toBe(SHA);
+    const gitDir = fakeRepo(join(root, 'main'), { head: `${SHA}\n`, origin: 'git@github.com:acme/agent.git' });
+    expect(detect(undefined, { source: join(root, 'main', 'agent.ts') })[VCS_REVISION]).toBe(SHA);
 
     const worktreeGit = join(gitDir, 'worktrees', 'wt');
-    mkdirSync(worktreeGit, { recursive: true });
-    writeFileSync(join(worktreeGit, 'HEAD'), 'ref: refs/heads/feature\n');
-    writeFileSync(join(worktreeGit, 'commondir'), '../..\n');
-    writeFileSync(join(gitDir, 'refs', 'heads', 'feature'), `${OTHER_SHA}\n`);
-    const checkout = join(root, 'wt');
-    mkdirSync(checkout);
-    writeFileSync(join(checkout, '.git'), `gitdir: ${worktreeGit}\n`);
-    expect(detectVcs(undefined, { env: {}, cwd: checkout })).toEqual({
+    write(join(worktreeGit, 'HEAD'), 'ref: refs/heads/feature\n');
+    write(join(worktreeGit, 'commondir'), '../..\n');
+    write(join(worktreeGit, 'index'), gitIndex('agent.ts'));
+    write(join(gitDir, 'refs', 'heads', 'feature'), `${OTHER_SHA}\n`);
+    write(join(root, 'wt', '.git'), `gitdir: ${worktreeGit}\n`);
+    expect(detect(undefined, { source: write(join(root, 'wt', 'agent.ts')) })).toEqual({
       [VCS_REVISION]: OTHER_SHA,
       [VCS_SOURCE]: 'git',
       [VCS_BRANCH]: 'feature',
-      [VCS_REPOSITORY]: 'https://github.com/acme/agent',
+      [VCS_REPOSITORY]: CLEAN_URL,
     });
   });
 
-  it('borrows the repository only from a local checkout at the same commit', () => {
-    const cwd = tempDir();
-    fakeRepo(cwd, { refs: { 'refs/heads/main': SHA }, origin: 'git@github.com:acme/agent.git' });
-    expect(detectVcs(SHA, { env: {}, cwd })[VCS_REPOSITORY]).toBe('https://github.com/acme/agent');
-    expect(detectVcs(OTHER_SHA, { env: {}, cwd })).toEqual({ [VCS_REVISION]: OTHER_SHA, [VCS_SOURCE]: 'release' });
-  });
-
-  it('flags uncommitted changes on every span and never claims a clean checkout', async () => {
-    let gitAvailable = true;
+  it('agrees with a real git index, and flags uncommitted changes but never a clean checkout', async () => {
     try {
       execFileSync('git', ['--version'], { stdio: 'ignore' });
     } catch {
-      gitAvailable = false;
+      return;
     }
-    if (!gitAvailable) return;
-    const cwd = tempDir();
+    const root = tempDir();
+    const author = { GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@example.com' };
+    const committer = { GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@example.com' };
     const git = (...args: string[]) =>
-      execFileSync('git', args, {
-        cwd,
-        stdio: 'ignore',
-        env: { ...process.env, GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@example.com', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@example.com' },
-      });
+      execFileSync('git', args, { cwd: root, stdio: 'ignore', env: { ...process.env, ...author, ...committer } });
+    const sourceFile = write(join(root, 'agent.ts'), 'export const a = 1;\n');
     git('init', '-q', '-b', 'main');
-    writeFileSync(join(cwd, 'agent.ts'), 'export const a = 1;\n');
     git('add', 'agent.ts');
     git('commit', '-q', '-m', 'init');
-    writeFileSync(join(cwd, 'agent.ts'), 'export const a = 2;\n');
+    write(sourceFile, 'export const a = 2;\n');
 
-    const found = detectVcs(undefined, { env: {}, cwd });
-    const sha = found[VCS_REVISION];
-    await vi.waitFor(() => expect(vcsKnownDirty(sha)).toBe(true), { timeout: 5000 });
+    const commitIdentity = new CommitIdentity({ env: {}, sourceFile });
+    const resource = new Resource(commitIdentity.attributes());
+    expect(resource.attributes[VCS_SOURCE]).toBe('git');
+    await vi.waitFor(() => expect(commitIdentity.hasChanges(resource)).toBe(true), { timeout: 5000 });
 
     const sink = new InMemorySpanExporter();
-    const provider = new BasicTracerProvider({ resource: new Resource(found) });
-    provider.addSpanProcessor(new NeatlogsSpanProcessor({ ownAllSpans: true }));
+    const provider = new BasicTracerProvider({ resource });
+    provider.addSpanProcessor(new NeatlogsSpanProcessor({ ownAllSpans: true, commitIdentity }));
     provider.addSpanProcessor(new SimpleSpanProcessor(sink));
-    const tracer = provider.getTracer('neatlogs.trace');
-    const root = tracer.startSpan('root');
-    root.end();
+    provider.getTracer('neatlogs.trace').startSpan('root').end();
     expect(sink.getFinishedSpans()[0].attributes[VCS_DIRTY]).toBe(true);
 
     // Untracked files and later edits are not checked, so nothing is reported.
     git('checkout', '-q', 'agent.ts');
-    writeFileSync(join(cwd, 'untracked.ts'), 'export const b = 1;\n');
-    detectVcs(undefined, { env: {}, cwd });
+    write(join(root, 'untracked.ts'), 'export const b = 1;\n');
+    const clean = new CommitIdentity({ env: {}, sourceFile });
     await new Promise((done) => setTimeout(done, 500));
-    expect(vcsKnownDirty(sha)).toBe(false);
+    expect(clean.hasChanges(resource)).toBe(false);
+  });
+});
+
+/** Runs `code` as the application file `path`. */
+function runApp<T>(path: string, code: string, globals: Record<string, unknown>): T {
+  const names = Object.keys(globals).join(', ');
+  const run = vm.runInThisContext(`(function (${names}) { return ${code}; })`, { filename: path });
+  return run(...Object.values(globals)) as T;
+}
+
+describe('commit on setup and export', () => {
+  beforeEach(() => {
+    for (const name of ['NEATLOGS_RELEASE', 'OTEL_RESOURCE_ATTRIBUTES', 'GITHUB_ACTIONS']) vi.stubEnv(name, '');
+  });
+
+  afterEach(async () => {
+    await shutdown();
+    vi.unstubAllEnvs();
+    vi.restoreAllMocks();
+  });
+
+  it('reads the repository of the file that calls init() or Client()', async () => {
+    const root = tempDir();
+    fakeRepo(join(root, 'app'));
+    fakeRepo(join(root, 'elsewhere'), { sha: OTHER_SHA });
+    vi.spyOn(process, 'cwd').mockReturnValue(join(root, 'elsewhere'));
+    const app = join(root, 'app', 'agent.ts');
+    const options = "{ apiKey: 'test', workflowName: 'w', disableExport: true }";
+    const start = () => runApp<Promise<void>>(app, `init(${options})`, { init });
+    const revision = (provider: unknown) => (provider as { resource: Resource }).resource.attributes[VCS_REVISION];
+
+    await start();
+    expect(revision(getTracerProvider())).toBe(SHA);
+    // Started while the previous setup is still closing.
+    const closing = shutdown();
+    await Promise.all([closing, start()]);
+    expect(revision(getTracerProvider())).toBe(SHA);
+
+    const client = runApp<Client>(app, `new Client(${options})`, { Client });
+    expect(revision(client.tracerProvider)).toBe(SHA);
+    await client.shutdown();
+  });
+
+  async function exported(resource: Resource, attributes = {}, commitIdentity?: CommitIdentity) {
+    const sink = new InMemorySpanExporter();
+    const exporter = new FilteringExporter(sink, undefined, undefined, undefined, commitIdentity);
+    const provider = new BasicTracerProvider({ resource });
+    provider.addSpanProcessor(new SimpleSpanProcessor(exporter));
+    provider.getTracer('app').startSpan('s', { attributes }).end();
+    await vi.waitFor(() => expect(sink.getFinishedSpans()).toHaveLength(1));
+    return sink.getFinishedSpans()[0];
+  }
+
+  it('cleans whatever resource a span carries', async () => {
+    const declared = new Resource({ [VCS_REPOSITORY]: SECRET_URL, [VCS_BRANCH]: 'main', team: 'support' });
+    const span = await exported(declared, { [VCS_REPOSITORY]: SECRET_URL, step: 1 });
+    expect(span.resource.attributes).toMatchObject({ [VCS_REPOSITORY]: CLEAN_URL, [VCS_BRANCH]: 'main', team: 'support' });
+    expect(span.attributes).toEqual({ [VCS_REPOSITORY]: CLEAN_URL, step: 1 });
+    expect(span).toMatchObject({ name: 's', ended: true });
+
+    const released = await exported(declared, {}, new CommitIdentity({ release: SHA, env: {} }));
+    expect(released.resource.attributes).toMatchObject({ [VCS_REVISION]: SHA, [VCS_SOURCE]: 'release', team: 'support' });
+    expect(released.resource.attributes).not.toHaveProperty(VCS_REPOSITORY);
+    expect(released.resource.attributes).not.toHaveProperty(VCS_BRANCH);
+  });
+
+  it('sends the commit and no credentials from a caller-owned provider', async () => {
+    const sent: Array<{ name: string; resource: Resource }> = [];
+    vi.stubEnv('NEATLOGS_DISABLE_EXPORT', '');
+    vi.spyOn(OTLPTraceExporter.prototype, 'export').mockImplementation((spans, done) => {
+      sent.push(...spans);
+      done({ code: 0 });
+    });
+    const tracerProvider = new BasicTracerProvider({ resource: new Resource({ [VCS_REPOSITORY]: SECRET_URL }) });
+    await init({ apiKey: 'test', release: SHA, tracerProvider, registerShutdownHandlers: false });
+    await trace({ name: 'root', kind: 'WORKFLOW' }, async () => {});
+    await flush();
+    expect(sent.map(({ name }) => name)).toContain('root');
+    for (const { resource } of sent) {
+      expect(resource.attributes[VCS_REVISION]).toBe(SHA);
+      expect(JSON.stringify(resource.attributes)).not.toContain('tok_secret');
+    }
   });
 });
 

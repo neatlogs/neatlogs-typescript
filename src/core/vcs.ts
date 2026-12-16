@@ -1,21 +1,34 @@
 /**
  * Which commit of the application's own repository this process is running.
  *
- * Sources, first match wins: an explicit `release` that is a full commit SHA
- * (`init({ release })` / `NEATLOGS_RELEASE`), `OTEL_RESOURCE_ATTRIBUTES`, the
- * checkout the code runs from, then a hosting or CI platform's commit variable
- * (trusted only when that platform's own marker variable is set). Branch and
- * repository are only combined with a commit they belong to.
+ * Sources, first match wins:
+ *
+ * 1. an explicit `release` that is a full commit SHA;
+ * 2. `vcs.*` attributes the application set on its resource or in
+ *    `OTEL_RESOURCE_ATTRIBUTES`;
+ * 3. the checkout that tracks the source file which set up the SDK;
+ * 4. a hosting platform's commit variable, or a CI platform's when the code runs
+ *    inside a checkout at that commit. Both need the platform's marker variable.
+ *
+ * Nothing is sent when none applies: the working directory says where a process
+ * was started, not which code it runs. A branch or repository is only sent with
+ * the commit it was read with, or when another source names the same commit.
  */
 import { execFile } from 'node:child_process';
 import { readFileSync, realpathSync, statSync } from 'node:fs';
-import { dirname, join, normalize, resolve, sep } from 'node:path';
+import { dirname, join, normalize, relative, resolve, sep } from 'node:path';
+
+import type { Attributes } from '@opentelemetry/api';
+import { Resource } from '@opentelemetry/resources';
+import type { ReadableSpan } from '@opentelemetry/sdk-trace-base';
 
 export const VCS_REVISION = 'vcs.ref.head.revision';
 export const VCS_BRANCH = 'vcs.ref.head.name';
 export const VCS_REPOSITORY = 'vcs.repository.url.full';
 export const VCS_DIRTY = 'neatlogs.vcs.dirty';
 export const VCS_SOURCE = 'neatlogs.vcs.source';
+const DEPRECATED_REVISION = 'vcs.repository.ref.revision';
+const DECLARABLE = [VCS_REVISION, DEPRECATED_REVISION, VCS_BRANCH, VCS_REPOSITORY];
 
 type Env = Record<string, string | undefined>;
 export type VcsAttributes = Record<string, string>;
@@ -24,8 +37,6 @@ const SHA = /^[0-9a-f]{40}$/;
 const SCP_REMOTE = /^(?:[^@/\s]+@)?([A-Za-z0-9.-]+):(?!\/\/)(\S+)$/;
 const MAX_FILE_BYTES = 1 << 20;
 const DIRTY_TIMEOUT_MS = 2000;
-
-const dirtyChecks = new Map<string, { changed: boolean }>();
 
 export function validSha(value: unknown): string | undefined {
   if (typeof value !== 'string') return undefined;
@@ -112,6 +123,17 @@ interface Platform {
 
 const variable = (name: string) => (env: Env) => env[name];
 const repositoryFrom = (name: string) => (env: Env) => normalizeRepositoryUrl(env[name]);
+
+// Their variables describe the job's repository, which may not be the running code.
+const CI_PLATFORMS = new Set([
+  'github_actions',
+  'gitlab_ci',
+  'circleci',
+  'buildkite',
+  'aws_codebuild',
+  'bitbucket_pipelines',
+  'azure_pipelines',
+]);
 
 const PLATFORMS: Platform[] = [
   {
@@ -244,14 +266,9 @@ function decodeComponent(value: string): string {
   }
 }
 
-interface Declared {
-  revision?: string;
-  details: VcsAttributes;
-}
-
 /** `vcs.*` values the application set itself in OTEL_RESOURCE_ATTRIBUTES. */
-function declaredAttributes(env: Env): Declared {
-  const values: Record<string, string> = {};
+function declaredInEnvironment(env: Env): Record<string, unknown> {
+  const values: Record<string, unknown> = {};
   for (const entry of (env.OTEL_RESOURCE_ATTRIBUTES ?? '').split(',')) {
     const separator = entry.indexOf('=');
     if (separator < 1) continue;
@@ -259,15 +276,7 @@ function declaredAttributes(env: Env): Declared {
       entry.slice(separator + 1).trim(),
     );
   }
-  const details: VcsAttributes = {};
-  const branch = text(values[VCS_BRANCH]);
-  const repository = normalizeRepositoryUrl(values[VCS_REPOSITORY]);
-  if (branch) details[VCS_BRANCH] = branch;
-  if (repository) details[VCS_REPOSITORY] = repository;
-  return {
-    revision: text(values[VCS_REVISION]) ?? text(values['vcs.repository.ref.revision']),
-    details,
-  };
+  return values;
 }
 
 function findGitDir(start: string): { root: string; gitDir: string } | undefined {
@@ -326,10 +335,37 @@ function originUrl(common: string): string | undefined {
   return undefined;
 }
 
-/** Read HEAD, branch and origin from `.git` files; no git binary needed. */
-export function readLocalGit(start = process.cwd()): (VcsAttributes & { _root: string }) | undefined {
+/** Whether the checkout's index lists `path` (index formats 2 and 3). */
+function isTracked(gitDir: string, path: string): boolean {
   try {
-    const found = findGitDir(start);
+    const index = readFileSync(join(gitDir, 'index'));
+    if (index.toString('latin1', 0, 4) !== 'DIRC' || ![2, 3].includes(index.readUInt32BE(4))) {
+      return false;
+    }
+    const name = Buffer.from(`${path}\0`);
+    const length = Math.min(name.length - 1, 0xfff);
+    for (let start = index.indexOf(name, 12); start >= 0; start = index.indexOf(name, start + 1)) {
+      // The 16-bit flags before a name end with its length; format 3 may add 16 more.
+      if ([2, 4].some((back) => (index.readUInt16BE(start - back) & 0xfff) === length)) return true;
+    }
+  } catch {
+    // No readable index: the file cannot be tied to this checkout.
+  }
+  return false;
+}
+
+interface Checkout {
+  root: string;
+  attributes: VcsAttributes;
+  tracksSource: boolean;
+}
+
+/** The repository holding `sourceFile`, read from `.git` files without a git binary. */
+function readCheckout(sourceFile: string | undefined): Checkout | undefined {
+  if (!sourceFile) return undefined;
+  try {
+    const path = realpathSync(sourceFile);
+    const found = findGitDir(dirname(path));
     if (!found) return undefined;
     const common = commonDir(found.gitDir);
     const head = (readSmall(join(found.gitDir, 'HEAD')) ?? '').trim();
@@ -343,7 +379,11 @@ export function readLocalGit(start = process.cwd()): (VcsAttributes & { _root: s
       sha = validSha(head);
     }
     if (!sha) return undefined;
-    return { ...attributes(sha, 'git', branch, originUrl(common)), _root: found.root };
+    return {
+      root: found.root,
+      attributes: attributes(sha, 'git', branch, originUrl(common)),
+      tracksSource: isTracked(found.gitDir, relative(found.root, path).split(sep).join('/')),
+    };
   } catch {
     return undefined;
   }
@@ -353,56 +393,138 @@ function autoDetectEnabled(env: Env): boolean {
   return !['0', 'false', 'no'].includes((env.NEATLOGS_VCS_DETECT ?? '').trim().toLowerCase());
 }
 
-/** The entry script's folder when it is the application's, else the working directory. */
-function checkoutStart(): string {
-  try {
-    const entry = process.argv[1] ? realpathSync(process.argv[1]) : '';
-    if (entry && !entry.includes(`${sep}node_modules${sep}`)) return dirname(entry);
-  } catch {
-    // `node -e`, a REPL or a removed file: fall back to the working directory.
-  }
-  return process.cwd();
+export interface CommitIdentityOptions {
+  release?: string;
+  /** Absolute path of the application file that set up the SDK. */
+  sourceFile?: string;
+  env?: Env;
 }
 
-/** `vcs.*` resource attributes for the running commit; empty when none is found. */
-export function detectVcs(
-  release?: string,
-  options: { env?: Env; cwd?: string } = {},
-): VcsAttributes {
-  const env = options.env ?? process.env;
-  const declared = declaredAttributes(env);
-  try {
-    const explicit = validSha(release);
-    const declaredSha = validSha(declared.revision);
-    const auto = autoDetectEnabled(env);
-    const local = auto ? readLocalGit(options.cwd ?? checkoutStart()) : undefined;
-    const platform = auto ? fromPlatform(env) : undefined;
-    const found: VcsAttributes | undefined = explicit
-      ? attributes(explicit, 'release')
+/** The running commit, read once at setup and applied to exported resources. */
+export class CommitIdentity {
+  private readonly release: string | undefined;
+  private readonly environment: Record<string, unknown>;
+  private readonly checkout: Checkout | undefined;
+  private readonly platform: VcsAttributes | undefined;
+  private readonly resources = new WeakMap<Resource, Resource>();
+  private changed = false;
+
+  constructor({ release, sourceFile, env = process.env }: CommitIdentityOptions = {}) {
+    this.release = validSha(release);
+    this.environment = declaredInEnvironment(env);
+    if (!autoDetectEnabled(env)) return;
+    this.checkout = readCheckout(sourceFile);
+    this.platform = fromPlatform(env);
+    if (this.checkout) this.checkChanges(this.checkout);
+  }
+
+  private automatic(): VcsAttributes | undefined {
+    const { checkout, platform } = this;
+    if (checkout?.tracksSource) return checkout.attributes;
+    if (!platform) return undefined;
+    return !CI_PLATFORMS.has(platform[VCS_SOURCE]) ||
+      checkout?.attributes[VCS_REVISION] === platform[VCS_REVISION]
+      ? platform
+      : undefined;
+  }
+
+  /** `vcs.*` values for a resource on which the application set `declared`. */
+  attributes(declared: Readonly<Record<string, unknown>> = {}): VcsAttributes {
+    const set = DECLARABLE.some((key) => key in declared) ? declared : this.environment;
+    // A source other than "otel" marks values an earlier setup of this SDK wrote.
+    const own = [undefined, 'otel'].includes(set[VCS_SOURCE] as string | undefined) ? set : {};
+    const details: VcsAttributes = {};
+    const branch = text(own[VCS_BRANCH]);
+    const repository = normalizeRepositoryUrl(own[VCS_REPOSITORY]);
+    if (branch) details[VCS_BRANCH] = branch;
+    if (repository) details[VCS_REPOSITORY] = repository;
+    const declaredSha = validSha(own[VCS_REVISION]) ?? validSha(own[DEPRECATED_REVISION]);
+
+    const found = this.release
+      ? attributes(this.release, 'release')
       : declaredSha
         ? attributes(declaredSha, 'otel')
-        : local ?? platform;
-    if (!found) return declared.details;
-
-    const sha = found[VCS_REVISION];
-    const result: VcsAttributes = {};
-    for (const [key, value] of Object.entries(found)) {
-      if (!key.startsWith('_')) result[key] = value;
-    }
-    const donors: VcsAttributes[] = sha.startsWith((declared.revision ?? '').toLowerCase())
-      ? [declared.details]
-      : [];
-    if (local?.[VCS_REVISION] === sha) donors.push(local);
-    if (platform?.[VCS_REVISION] === sha) donors.push(platform);
-    for (const donor of donors) {
+        : this.automatic();
+    if (!found) return details;
+    const result = { ...found };
+    for (const source of [
+      { ...details, ...(declaredSha ? { [VCS_REVISION]: declaredSha } : {}) },
+      this.checkout?.attributes,
+      this.platform,
+    ]) {
+      if (source?.[VCS_REVISION] !== result[VCS_REVISION]) continue;
       for (const key of [VCS_BRANCH, VCS_REPOSITORY]) {
-        if (!(key in result) && donor[key]) result[key] = donor[key];
+        if (!result[key] && source[key]) result[key] = source[key];
       }
     }
-    if (local?.[VCS_REVISION] === sha) startDirtyCheck(local._root, sha);
     return result;
-  } catch {
-    return declared.details;
+  }
+
+  /** `resource` naming one commit with its own repository, without credentials. */
+  applyTo(resource: Resource): Resource {
+    const cached = this.resources.get(resource);
+    if (cached) return cached;
+    const current = resource.attributes;
+    const found = this.attributes(current);
+    const replaced = found[VCS_REVISION] ? [...DECLARABLE, VCS_SOURCE] : [VCS_REPOSITORY];
+    const next: Attributes = { ...found };
+    for (const [key, value] of Object.entries(current)) {
+      if (!replaced.includes(key)) next[key] = value;
+    }
+    const keys = Object.keys(next);
+    const applied =
+      keys.length === Object.keys(current).length && keys.every((key) => next[key] === current[key])
+        ? resource
+        : new Resource(next);
+    if (!resource.asyncAttributesPending) this.resources.set(resource, applied);
+    return applied;
+  }
+
+  /** `span` as it may be exported, whichever provider's resource it carries. */
+  exportable(span: ReadableSpan): ReadableSpan {
+    const resource = this.applyTo(span.resource);
+    const repository = span.attributes[VCS_REPOSITORY];
+    const safe = normalizeRepositoryUrl(repository);
+    if (resource === span.resource && repository === safe) return span;
+    const { [VCS_REPOSITORY]: _unsafe, ...rest } = span.attributes;
+    return Object.create(span, {
+      resource: { value: resource, enumerable: true },
+      attributes: { value: safe ? { ...rest, [VCS_REPOSITORY]: safe } : rest, enumerable: true },
+    }) as ReadableSpan;
+  }
+
+  /**
+   * True once uncommitted changes to the commit of `resource` were seen at
+   * startup. False means "not known", never "clean": the check skips untracked
+   * files and does not see later edits.
+   */
+  hasChanges(resource: Resource): boolean {
+    return (
+      this.changed &&
+      this.applyTo(resource).attributes[VCS_REVISION] === this.checkout?.attributes[VCS_REVISION]
+    );
+  }
+
+  private checkChanges({ root, attributes: { [VCS_REVISION]: sha } }: Checkout): void {
+    try {
+      const child = execFile(
+        'git',
+        ['-C', root, 'status', '--porcelain=v2', '--branch', '--untracked-files=no'],
+        { env: gitEnv(), timeout: DIRTY_TIMEOUT_MS, maxBuffer: MAX_FILE_BYTES, windowsHide: true },
+        (error, stdout) => {
+          if (error) return;
+          const lines = String(stdout).split('\n');
+          this.changed =
+            lines.includes(`# branch.oid ${sha}`) &&
+            lines.some((line) => line !== '' && !line.startsWith('#'));
+        },
+      );
+      // Never keep the process alive for this check.
+      child.on('error', () => {});
+      child.unref();
+    } catch {
+      // git is not installed; leave the flag unknown.
+    }
   }
 }
 
@@ -414,36 +536,4 @@ function gitEnv(): NodeJS.ProcessEnv {
   env.GIT_OPTIONAL_LOCKS = '0';
   env.GIT_TERMINAL_PROMPT = '0';
   return env;
-}
-
-function startDirtyCheck(root: string, sha: string): void {
-  const check = { changed: false };
-  dirtyChecks.set(sha, check);
-  try {
-    const child = execFile(
-      'git',
-      ['-C', root, 'status', '--porcelain=v2', '--branch', '--untracked-files=no'],
-      { env: gitEnv(), timeout: DIRTY_TIMEOUT_MS, maxBuffer: MAX_FILE_BYTES, windowsHide: true },
-      (error, stdout) => {
-        if (error) return;
-        const lines = String(stdout).split('\n');
-        check.changed =
-          lines.includes(`# branch.oid ${sha}`) &&
-          lines.some((line) => line !== '' && !line.startsWith('#'));
-      },
-    );
-    // Never keep the process alive for this check.
-    child.on('error', () => {});
-    child.unref();
-  } catch {
-    // git is not installed; leave the flag unknown.
-  }
-}
-
-/**
- * True once uncommitted changes were seen at startup. False means "not known",
- * never "clean": the check skips untracked files and does not see later edits.
- */
-export function vcsKnownDirty(sha: unknown): boolean {
-  return typeof sha === 'string' && dirtyChecks.get(sha)?.changed === true;
 }

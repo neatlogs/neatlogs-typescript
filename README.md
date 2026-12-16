@@ -725,14 +725,17 @@ await streamText({
 
 Every trace records which commit of your repository produced it (`vcs.ref.head.revision`,
 `vcs.ref.head.name`, `vcs.repository.url.full`). The SDK takes the first of: `release` /
-`NEATLOGS_RELEASE` when it is a full commit SHA, `vcs.*` values in `OTEL_RESOURCE_ATTRIBUTES`, the
-`.git` checkout your code runs from, then your host's or CI's commit variable (Vercel, Netlify,
-Render, Railway, Heroku, GitHub Actions, GitLab CI, AWS CodeBuild and others). Credentials in
-repository URLs are never sent. `neatlogs.vcs.dirty` is set when uncommitted changes were seen at
-startup; its absence does not mean the checkout was clean. With your own `tracerProvider`, set these
-attributes on its resource yourself. Container images usually ship without `.git`, so pass the commit
-at build time (`docker build --build-arg GIT_SHA=$(git rev-parse HEAD)` with
-`ENV NEATLOGS_RELEASE=$GIT_SHA`).
+`NEATLOGS_RELEASE` when it is a full commit SHA, `vcs.*` values on your own `tracerProvider` or in
+`OTEL_RESOURCE_ATTRIBUTES`, the `.git` checkout that tracks the file calling `init()`, then your
+host's commit variable (Vercel, Netlify, Render, Railway, Heroku and others). A CI job's variable is
+used when the code runs inside that job's checkout. Otherwise no commit is sent: the folder a process
+is started from does not say which code it runs. The branch and repository are only sent when they
+belong to the same commit, and never with credentials. `neatlogs.vcs.dirty` is set when uncommitted
+changes were seen at startup; its absence does not mean the checkout was clean.
+
+Built output such as `dist/` is usually not tracked by git, and container images usually ship without
+`.git`. Pass the commit at build time there (`docker build --build-arg GIT_SHA=$(git rev-parse HEAD)`
+with `ENV NEATLOGS_RELEASE=$GIT_SHA`).
 
 ### Programmatic Configuration
 

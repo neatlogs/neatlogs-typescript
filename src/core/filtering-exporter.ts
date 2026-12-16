@@ -19,6 +19,7 @@ import {
 } from './media.js';
 import { DisabledUploadAuthority, type UploadAuthority } from './upload-authority.js';
 import { isHttpSpan } from './http-span.js';
+import { CommitIdentity } from './vcs.js';
 import { captureExportSettled } from '../dataset/capture-scope.js';
 
 const MEDIA_RESOLUTION_CONCURRENCY = 4;
@@ -154,6 +155,7 @@ export class FilteringExporter implements SpanExporter {
     private readonly diagnostics?: DeliveryDiagnostics,
     private readonly uploadAuthority: UploadAuthority = new DisabledUploadAuthority(),
     private readonly _onPrepared?: (spans: readonly ReadableSpan[]) => void,
+    private readonly commitIdentity = new CommitIdentity({ env: {} }),
   ) {}
 
   export(spans: ReadableSpan[], resultCallback: (result: ExportResult) => void): void {
@@ -207,7 +209,12 @@ export class FilteringExporter implements SpanExporter {
         span: maskedReadableSpan(span, maskedData),
         mediaReady,
       };
-    }).then(
+    }).then((prepared) =>
+      prepared.map(({ span, mediaReady }) => ({
+        span: span && this.commitIdentity.exportable(span),
+        mediaReady,
+      })),
+    ).then(
       (prepared) => {
         const filtered = prepared
           .map((item) => item.span)
