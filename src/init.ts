@@ -32,7 +32,10 @@ import {
   CompletionMarkerSpanProcessor,
   NeatlogsSpanProcessor,
 } from "./core/span-processor.js";
-import { addVerificationMarkerResourceAttribute } from "./core/resource.js";
+import {
+  addReleaseResourceAttributes,
+  addVerificationMarkerResourceAttribute,
+} from "./core/resource.js";
 import { spanLimitsForCaptureEverything } from "./constants.js";
 import { getRegisteredClients } from "./core/client-registry.js";
 import { registerCaptureProvider } from './dataset/capture-scope.js';
@@ -553,9 +556,10 @@ async function _performInit(options: InitOptions): Promise<void> {
   // 9. Build OTel Resource
   const resourceAttrs: Record<string, string | number | boolean> = {
     [ATTR_SERVICE_NAME]: options.workflowName || "neatlogs-app",
-    "service.version": __version__,
+    "neatlogs.sdk.version": __version__,
     "neatlogs.workflow_name": resolvedWorkflowName,
   };
+  addReleaseResourceAttributes(resourceAttrs, options.release);
   if (options.doctorProbe) {
     resourceAttrs['neatlogs.doctor'] = true;
     resourceAttrs['neatlogs.doctor.version'] = 'v1';

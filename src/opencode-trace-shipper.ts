@@ -379,7 +379,7 @@ export class TraceShipper {
 
     const resourceAttributes: Array<{ key: string; value: { stringValue: string } }> = [
       { key: 'service.name', value: { stringValue: 'neatlogs.opencode' } },
-      { key: 'service.version', value: { stringValue: __version__ } },
+      { key: 'neatlogs.sdk.version', value: { stringValue: __version__ } },
     ];
     if (this.workflowName) {
       resourceAttributes.push({

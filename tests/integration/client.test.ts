@@ -51,6 +51,7 @@ function makeClient(name: string, captureLogs = false) {
 
 afterEach(async () => {
   await Promise.all(clients.splice(0).map((client) => client.shutdown()));
+  vi.unstubAllEnvs();
 });
 
 describe("Client", () => {
@@ -391,6 +392,10 @@ describe("Client", () => {
   );
 
   it("splits multi-span batches in Client using configured maxExportBytes", async () => {
+    // The byte budget below is exact; keep machine-dependent attributes (the
+    // checkout's commit, the test file's path) out of the encoded size.
+    vi.stubEnv("NEATLOGS_VCS_DETECT", "false");
+    vi.stubEnv("NEATLOGS_CAPTURE_CODE_LOCATION", "false");
     const batches: ReadableSpan[][] = [];
     const exporter: SpanExporter = {
       export(spans, callback) {

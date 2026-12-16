@@ -38,7 +38,10 @@ import {
 } from "./observable-batch-processors.js";
 import { getLogger } from "./logger.js";
 import { runWithFreshNeatlogsContext } from "./provider.js";
-import { addVerificationMarkerResourceAttribute } from "./resource.js";
+import {
+  addReleaseResourceAttributes,
+  addVerificationMarkerResourceAttribute,
+} from "./resource.js";
 import {
   CompletionMarkerSpanProcessor,
   NeatlogsSpanProcessor,
@@ -61,6 +64,8 @@ export interface ClientOptions {
   workflowName: string;
   endpoint?: string;
   tags?: string[];
+  /** Deployed version, ideally the full git commit SHA. Falls back to NEATLOGS_RELEASE. */
+  release?: string;
   captureLogs?: boolean;
   batchSize?: number;
   /** Maximum encoded OTLP byte budget per span export request. Defaults to 4 MiB. */
@@ -171,12 +176,13 @@ export class Client {
     this.workflowName = workflowName;
     const resourceAttributes: Record<string, string | number | boolean> = {
       [ATTR_SERVICE_NAME]: workflowName,
-      "service.version": __version__,
+      "neatlogs.sdk.version": __version__,
       "neatlogs.workflow_name": workflowName,
     };
     if (options.tags?.length) {
       resourceAttributes["neatlogs.tags"] = options.tags.join(",");
     }
+    addReleaseResourceAttributes(resourceAttributes, options.release);
     addVerificationMarkerResourceAttribute(resourceAttributes);
     const resource = new Resource(resourceAttributes);
 

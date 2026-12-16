@@ -1,3 +1,5 @@
+import { detectVcs } from './vcs.js';
+
 const VERIFICATION_MARKER_KEY = 'neatlogs.verification.marker';
 const MAX_VERIFICATION_MARKER_LENGTH = 128;
 
@@ -32,3 +34,13 @@ export function addVerificationMarkerResourceAttribute(
   if (marker) attributes[VERIFICATION_MARKER_KEY] = marker;
 }
 
+
+/** The release label and the running commit of the application's repository. */
+export function addReleaseResourceAttributes(
+  attributes: Record<string, string | number | boolean>,
+  release: string | undefined = process.env.NEATLOGS_RELEASE,
+): void {
+  const label = typeof release === 'string' ? release.trim() : '';
+  if (label) attributes['neatlogs.provenance.release'] = label.slice(0, 1024);
+  Object.assign(attributes, detectVcs(label || undefined));
+}

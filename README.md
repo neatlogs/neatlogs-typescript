@@ -719,6 +719,18 @@ await streamText({
 | `NEATLOGS_API_KEY` | API key (fallback when `apiKey` option is not provided) |
 | `NEATLOGS_DISABLE_EXPORT` | Set to `true`, `1`, or `yes` to disable export |
 | `NEATLOGS_UPLOADS_ENABLED` | Set to `true`, `1`, or `yes` to enable authenticated typed-media and oversized-OTLP uploads |
+| `NEATLOGS_RELEASE` | Deployed version, ideally the full git commit SHA (fallback when the `release` option is not provided) |
+| `NEATLOGS_VCS_DETECT` | Set to `false` to stop detecting the running commit from your host, CI or `.git` |
+| `NEATLOGS_CAPTURE_CODE_LOCATION` | Set to `false` to stop recording the file and line of your code that started each span |
+
+Every trace records which commit of your repository produced it (`vcs.ref.head.revision`,
+`vcs.ref.head.name`, `vcs.repository.url.full`). The SDK takes the first of: `release` /
+`NEATLOGS_RELEASE` when it is a full commit SHA, `OTEL_RESOURCE_ATTRIBUTES`, your host's or CI's
+commit variable (Vercel, Netlify, Render, Railway, Heroku, GitHub Actions, GitLab CI, AWS
+CodeBuild and others), then the `.git` folder above the working directory. Credentials in
+repository URLs are never sent. Container images usually ship without `.git`, so pass the commit
+at build time (`docker build --build-arg GIT_SHA=$(git rev-parse HEAD)` with
+`ENV NEATLOGS_RELEASE=$GIT_SHA`).
 
 ### Programmatic Configuration
 
