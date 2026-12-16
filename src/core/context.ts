@@ -253,6 +253,30 @@ export function setTraceOutput(value: unknown): void {
   }
 }
 
+/**
+ * Declare the trace's input explicitly, on the trace ROOT span, for example
+ * the user's message when the root's own arguments are not a readable input.
+ * Stamped as `neatlogs.input.value`, which the backend reads before any
+ * derived input. No-op when called outside an active trace. Never throws.
+ *
+ * @param value - The value to show as the trace's input.
+ */
+export function setTraceInput(value: unknown): void {
+  try {
+    const span = getNeatlogsRootSpan() ?? getActiveNeatlogsSpan();
+    if (!span) return;
+    const captured = captureMedia(
+      span,
+      'neatlogs.input.value',
+      serializeObj(value),
+      'input',
+    );
+    span.setAttribute('neatlogs.input.value', safeJsonDumps(captured));
+  } catch (err) {
+    logger.warn(`[setTraceInput] failed to set trace input: ${err}`);
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Main trace() function
 // ---------------------------------------------------------------------------
