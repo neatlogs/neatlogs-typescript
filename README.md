@@ -738,8 +738,8 @@ Built output such as `dist/` is usually not tracked by git, and container images
 with `ENV NEATLOGS_RELEASE=$GIT_SHA`).
 
 The file that started a span is never sent as an absolute path: it starts at your repository, or at
-your application's folder when there is no `.git`. `neatlogs.code.file.revision` names the commit in
-which git tracks the file, when that is known.
+your application's folder when there is no `.git`. `neatlogs.code.file.revision` is the trace's
+commit when git confirms that it holds the file; without a `git` binary nothing is confirmed.
 
 ### Programmatic Configuration
 

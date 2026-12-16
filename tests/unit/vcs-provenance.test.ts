@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import vm from 'node:vm';
 
-import type { Tracer } from '@opentelemetry/api';
+import type { Attributes, Tracer } from '@opentelemetry/api';
 import { Resource } from '@opentelemetry/resources';
 import {
   BasicTracerProvider,
@@ -527,6 +527,56 @@ describe('file paths', () => {
     expect(find('mapped')![FILE_PATH]).toBe('dm.ts');
     expect(find('mapped')).not.toHaveProperty([FILE_REVISION]);
     expect(JSON.stringify(find('mapped'))).not.toContain('/srv/secret');
+  });
+
+  async function exportedAttributes(resource: Attributes, attributes: Attributes) {
+    const sink = new InMemorySpanExporter();
+    const exporter = new FilteringExporter(sink);
+    const provider = new BasicTracerProvider({ resource: new Resource(resource) });
+    provider.addSpanProcessor(new SimpleSpanProcessor(exporter));
+    provider.getTracer('app').startSpan('s', { attributes }).end();
+    await provider.forceFlush();
+    const [span] = sink.getFinishedSpans();
+    return { span: span.attributes, resource: span.resource.attributes };
+  }
+
+  it('confirms only a file that the exported commit holds', async () => {
+    const root = tempDir();
+    const git = (...args: string[]) =>
+      execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', ...args], { cwd: root })
+        .toString()
+        .trim();
+    git('init', '-q', '-b', 'main');
+    write(join(root, 'agent.ts'));
+    git('add', 'agent.ts');
+    git('commit', '-q', '-m', root);
+    write(join(root, 'staged.ts'));
+    git('add', 'staged.ts');
+    const commit = git('rev-parse', 'HEAD');
+    const location = async (file: string, revision: string) =>
+      (await exportedAttributes({ [VCS_REVISION]: revision }, sourceFileAttributes(join(root, file)))).span;
+
+    expect(await location('agent.ts', commit)).toEqual({ [FILE_PATH]: 'agent.ts', [FILE_REVISION]: commit });
+    // In the index, but not in the commit the trace reports.
+    expect(sourceFileAttributes(join(root, 'staged.ts'))).toHaveProperty([FILE_REVISION], commit);
+    expect(await location('staged.ts', commit)).toEqual({ [FILE_PATH]: 'staged.ts' });
+    // In a commit, but not the one the trace reports.
+    expect(await location('agent.ts', OTHER_SHA)).toEqual({ [FILE_PATH]: 'agent.ts' });
+  });
+
+  it('does not confirm a file when git cannot answer', async () => {
+    const root = tempDir();
+    fakeRepo(root, { sha: 'e'.repeat(40) });
+    const attributes = sourceFileAttributes(join(root, 'agent.ts'));
+    expect(attributes).toHaveProperty([FILE_REVISION]);
+    const { span } = await exportedAttributes({ [VCS_REVISION]: 'e'.repeat(40) }, attributes);
+    expect(span).toEqual({ [FILE_PATH]: 'agent.ts' });
+  });
+
+  it('applies the path rules to resource attributes too', async () => {
+    const { resource } = await exportedAttributes({ [FILE_PATH]: '/srv/secret/dm.ts', [FILE_REVISION]: SHA, n: 1 }, {});
+    expect(resource).toMatchObject({ [FILE_PATH]: 'dm.ts', n: 1 });
+    expect(resource).not.toHaveProperty([FILE_REVISION]);
   });
 });
 

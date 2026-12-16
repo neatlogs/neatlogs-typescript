@@ -6,10 +6,10 @@ import { fileURLToPath } from 'node:url';
 
 import type { Attributes } from '@opentelemetry/api';
 
-import { VCS_REVISION, autoDetectEnabled, readCheckout } from './vcs.js';
+import { VCS_REVISION, autoDetectEnabled, filesInCommit, readCheckout } from './vcs.js';
 
 export const FILE_PATH = 'neatlogs.code.file.path';
-/** The commit in which git tracks the file at that path. Absent when not known. */
+/** The commit that holds the file at that path. Absent when not known. */
 export const FILE_REVISION = 'neatlogs.code.file.revision';
 
 const PATH_KEYS = [FILE_PATH, 'code.file.path', 'code.filepath'];
@@ -53,9 +53,11 @@ function locate(file: string): SourceFileAttributes {
   if (installed >= 0) return { [FILE_PATH]: file.slice(installed + 1).split(sep).join('/') };
   const checkout = autoDetectEnabled(process.env) ? readCheckout(file) : undefined;
   if (checkout) {
+    const commit = checkout.attributes[VCS_REVISION];
+    if (!checkouts.has(commit)) checkouts.set(commit, checkout.root);
     return {
       [FILE_PATH]: checkout.sourcePath,
-      ...(checkout.tracksSource ? { [FILE_REVISION]: checkout.attributes[VCS_REVISION] } : {}),
+      ...(checkout.tracksSource ? { [FILE_REVISION]: commit } : {}),
     };
   }
   const folder = projectFolder(file) ?? process.cwd();
@@ -64,6 +66,10 @@ function locate(file: string): SourceFileAttributes {
 }
 
 const sourceFiles = new Map<string, SourceFileAttributes>();
+/** A folder where each commit is checked out. */
+const checkouts = new Map<string, string>();
+/** Whether `commit:path` exists. */
+const committed = new Map<string, boolean>();
 
 /**
  * Where an application file is in its repository, never its absolute path.
@@ -175,4 +181,38 @@ export function userCallSite(): Attributes | undefined {
     ...(frame.functionName ? { 'neatlogs.code.function.name': frame.functionName } : {}),
     'neatlogs.code.namespace': source[FILE_PATH].replace(/\.[^./\\]+$/, ''),
   };
+}
+
+/**
+ * Keep a file's revision only when it is the exported commit and holds the file.
+ * `spans` pairs the attributes of each span with the commit on its resource.
+ */
+export async function confirmSourceFiles(
+  spans: ReadonlyArray<{ attributes: Attributes; commit: unknown }>,
+): Promise<Attributes[]> {
+  const claim = ({ attributes, commit }: { attributes: Attributes; commit: unknown }) => {
+    const path = attributes[FILE_PATH] ?? attributes['code.file.path'];
+    return typeof path === 'string' && typeof commit === 'string' && attributes[FILE_REVISION] === commit
+      ? { commit, path }
+      : undefined;
+  };
+  const unknown = new Map<string, Set<string>>();
+  for (const { commit, path } of spans.map(claim).filter((found) => found !== undefined)) {
+    if (committed.has(`${commit}:${path}`)) continue;
+    unknown.set(commit, (unknown.get(commit) ?? new Set()).add(path));
+  }
+  for (const [commit, paths] of unknown) {
+    const root = checkouts.get(commit);
+    const held = root ? await filesInCommit(root, commit, [...paths]) : new Set<string>();
+    for (const path of paths) {
+      if (committed.size < MAX_SOURCE_FILES) committed.set(`${commit}:${path}`, held.has(path));
+    }
+  }
+  return spans.map((span) => {
+    if (!(FILE_REVISION in span.attributes)) return span.attributes;
+    const found = claim(span);
+    if (found && committed.get(`${found.commit}:${found.path}`)) return span.attributes;
+    const { [FILE_REVISION]: _unconfirmed, ...rest } = span.attributes;
+    return rest;
+  });
 }

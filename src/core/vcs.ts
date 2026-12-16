@@ -14,7 +14,7 @@
  * was started, not which code it runs. A branch or repository is only sent with
  * the commit it was read with, or when another source names the same commit.
  */
-import { execFile } from 'node:child_process';
+import { execFile, type ChildProcess } from 'node:child_process';
 import { readFileSync, realpathSync, statSync } from 'node:fs';
 import { dirname, join, normalize, relative, resolve, sep } from 'node:path';
 
@@ -35,7 +35,7 @@ export type VcsAttributes = Record<string, string>;
 const SHA = /^[0-9a-f]{40}$/;
 const SCP_REMOTE = /^(?:[^@/\s]+@)?([A-Za-z0-9.-]+):(?!\/\/)(\S+)$/;
 const MAX_FILE_BYTES = 1 << 20;
-const DIRTY_TIMEOUT_MS = 2000;
+const GIT_TIMEOUT_MS = 2000;
 
 export function validSha(value: unknown): string | undefined {
   if (typeof value !== 'string') return undefined;
@@ -504,26 +504,35 @@ export class CommitIdentity {
   }
 
   private checkChanges({ root, attributes: { [VCS_REVISION]: sha } }: Checkout): void {
-    try {
-      const child = execFile(
-        'git',
-        ['-C', root, 'status', '--porcelain=v2', '--branch', '--untracked-files=no'],
-        { env: gitEnv(), timeout: DIRTY_TIMEOUT_MS, maxBuffer: MAX_FILE_BYTES, windowsHide: true },
-        (error, stdout) => {
-          if (error) return;
-          const lines = String(stdout).split('\n');
-          this.changed =
-            lines.includes(`# branch.oid ${sha}`) &&
-            lines.some((line) => line !== '' && !line.startsWith('#'));
-        },
-      );
-      // Never keep the process alive for this check.
-      child.on('error', () => {});
-      child.unref();
-    } catch {
-      // git is not installed; leave the flag unknown.
-    }
+    const status = ['status', '--porcelain=v2', '--branch', '--untracked-files=no'];
+    const child = runGit(root, status, (output) => {
+      const lines = output.split('\n');
+      this.changed =
+        lines.includes(`# branch.oid ${sha}`) &&
+        lines.some((line) => line !== '' && !line.startsWith('#'));
+    });
+    // Never keep the process alive for this check.
+    child?.unref();
   }
+}
+
+/** Passes on the output of a git command; empty when git is missing, slow or refuses. */
+function runGit(root: string, args: string[], done: (output: string) => void): ChildProcess | undefined {
+  const options = { env: gitEnv(), timeout: GIT_TIMEOUT_MS, maxBuffer: MAX_FILE_BYTES, windowsHide: true };
+  try {
+    return execFile('git', ['-C', root, ...args], options, (error, stdout) => done(error ? '' : stdout));
+  } catch {
+    done('');
+    return undefined;
+  }
+}
+
+/** Which of `paths` the commit itself holds; the index may list others. */
+export async function filesInCommit(root: string, sha: string, paths: string[]): Promise<Set<string>> {
+  const tree = ['ls-tree', '--full-tree', '--name-only', '-z', sha, '--', ...paths];
+  const output = await new Promise<string>((resolve) => void runGit(root, tree, resolve));
+  const listed = new Set(output.split('\0'));
+  return new Set(paths.filter((path) => listed.has(path)));
 }
 
 function gitEnv(): NodeJS.ProcessEnv {
@@ -533,5 +542,6 @@ function gitEnv(): NodeJS.ProcessEnv {
   }
   env.GIT_OPTIONAL_LOCKS = '0';
   env.GIT_TERMINAL_PROMPT = '0';
+  env.GIT_NO_LAZY_FETCH = '1';
   return env;
 }
