@@ -193,7 +193,11 @@ export class Client {
     addVerificationMarkerResourceAttribute(resourceAttributes);
     const resource = new Resource(resourceAttributes);
 
-    const endpoint = options.endpoint ?? DEFAULT_INGEST_ENDPOINT;
+    // Explicit endpoint wins, then NEATLOGS_ENDPOINT, then production, as in init().
+    const endpoint =
+      (options.endpoint ?? "").trim() ||
+      (process.env.NEATLOGS_ENDPOINT ?? "").trim() ||
+      DEFAULT_INGEST_ENDPOINT;
     const baseUrl = new URL(endpoint).origin;
     const uploadAuthority = disableExport
       ? new DisabledUploadAuthority("export_disabled")
