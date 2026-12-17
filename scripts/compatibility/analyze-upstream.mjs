@@ -244,12 +244,44 @@ async function fetchOfficialDocumentation(sources) {
   }));
 }
 
+// A tarball can 404 for a short while after a release is published, and the
+// registry or network can fail briefly. One such blip used to fail the whole
+// evidence step, so retry a few times with backoff before giving up.
+const TRANSIENT_NPM_PATTERN = /\b(?:E404|E429|E5\d\d|ETIMEDOUT|ECONNRESET|ECONNREFUSED|EAI_AGAIN|ENOTFOUND|EPIPE)\b|socket hang up|fetch failed/i;
+
+export function isTransientNpmError(error) {
+  if (typeof error?.status === 'number') return error.status === 429 || error.status >= 500;
+  return TRANSIENT_NPM_PATTERN.test(`${error?.stderr ?? ''}\n${error?.message ?? ''}`);
+}
+
+export async function retryTransient(operation, {
+  attempts = 4,
+  delayMs = 5000,
+  sleep = (ms) => new Promise((done) => setTimeout(done, ms)),
+  isTransient = isTransientNpmError,
+} = {}) {
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      return await operation(attempt);
+    } catch (error) {
+      if (attempt >= attempts || !isTransient(error)) throw error;
+      await sleep(delayMs * 2 ** (attempt - 1));
+    }
+  }
+}
+
 async function npmMetadata(packageName) {
-  const response = await fetch(`https://registry.npmjs.org/${encodeURIComponent(packageName)}`, {
-    headers: { 'user-agent': 'neatlogs-compatibility-monitor/1' },
+  return retryTransient(async () => {
+    const response = await fetch(`https://registry.npmjs.org/${encodeURIComponent(packageName)}`, {
+      headers: { 'user-agent': 'neatlogs-compatibility-monitor/1' },
+    });
+    if (!response.ok) {
+      const error = new Error(`npm registry returned ${response.status} for ${packageName}`);
+      error.status = response.status;
+      throw error;
+    }
+    return response.json();
   });
-  if (!response.ok) throw new Error(`npm registry returned ${response.status} for ${packageName}`);
-  return response.json();
 }
 
 function shouldReadArtifactText(path) {
@@ -263,9 +295,9 @@ function shouldReadArtifactText(path) {
 async function npmArtifact(packageName, version) {
   const directory = await mkdtemp(resolve(tmpdir(), 'neatlogs-npm-evidence-'));
   try {
-    const { stdout } = await execFileAsync('npm', [
+    const { stdout } = await retryTransient(() => execFileAsync('npm', [
       'pack', `${packageName}@${version}`, '--json', '--ignore-scripts', '--pack-destination', directory,
-    ], { cwd: directory, maxBuffer: 20 * 1024 * 1024 });
+    ], { cwd: directory, maxBuffer: 20 * 1024 * 1024 }));
     const result = JSON.parse(stdout)?.[0];
     if (!result || !Array.isArray(result.files)) {
       throw new Error(`npm pack returned no file manifest for ${packageName}@${version}`);
