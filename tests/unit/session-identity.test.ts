@@ -13,21 +13,28 @@ import {
 import { trace, _setSessionConfig } from '../../src/core/context.js';
 import { span } from '../../src/decorators/orchestration.js';
 import {
+  MAX_SESSION_NAME_CODE_POINTS,
   PARENT_SESSION_ID_KEY,
   SESSION_ENTRY_POINT_KEY,
   SESSION_FEATURE_NAME_KEY,
   SESSION_ID_KEY,
+  SESSION_NAME_KEY,
+  applySessionAttributes,
+  sanitizeSessionName,
 } from '../../src/core/session.js';
 import { END_USER_ID_KEY, END_USER_METADATA_KEY } from '../../src/core/end-user.js';
 import {
   identify,
   currentSessionId,
+  currentSessionName,
   currentParentSessionId,
   currentSessionFeatureName,
   currentSessionEntryPoint,
   currentEndUserId,
   currentEndUserMetadata,
 } from '../../src/core/identity.js';
+import { getProviderTracer } from '../../src/core/auto-root.js';
+import { wrapOpenAI } from '../../src/openai.js';
 import { _setNeatlogsProvider } from '../../src/core/provider.js';
 
 let provider: NodeTracerProvider;
@@ -326,7 +333,393 @@ describe('init() no longer carries session identity', () => {
     const b: import('../../src/types.js').InitOptions = { endUserId: 'x' };
     // @ts-expect-error autoSession removed from InitOptions
     const c: import('../../src/types.js').InitOptions = { autoSession: true };
-    void a; void b; void c;
+    // @ts-expect-error sessionName is per-request, not on InitOptions
+    const d: import('../../src/types.js').InitOptions = { sessionName: 'x' };
+    void a; void b; void c; void d;
+  });
+});
+
+describe('sessionName identity, reset rules, and sanitization', () => {
+  function hasLoneSurrogate(value: string): boolean {
+    for (let i = 0; i < value.length; i += 1) {
+      const code = value.charCodeAt(i);
+      if (code >= 0xd800 && code <= 0xdbff) {
+        const next = i + 1 < value.length ? value.charCodeAt(i + 1) : 0;
+        if (next < 0xdc00 || next > 0xdfff) return true;
+        i += 1;
+      } else if (code >= 0xdc00 && code <= 0xdfff) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  it('stamps neatlogs.session.name on trace({ sessionId, sessionName }) root without leaking raw option', async () => {
+    await trace(
+      { name: 'chat_turn', sessionId: 'chat_123', sessionName: '  Billing\tTriage  ' },
+      async () => {
+        await trace({ name: 'child_step', sessionName: 'Child Override' }, async () => 'inner');
+      },
+    );
+
+    const spans = exporter.getFinishedSpans();
+    const root = spans.find((s) => s.name === 'chat_turn');
+    const child = spans.find((s) => s.name === 'child_step');
+    expect(root?.attributes[SESSION_ID_KEY]).toBe('chat_123');
+    expect(root?.attributes[SESSION_NAME_KEY]).toBe('Billing Triage');
+    expect(root?.attributes['sessionName']).toBeUndefined();
+    expect(child?.attributes[SESSION_NAME_KEY]).toBeUndefined();
+    expect(child?.attributes['sessionName']).toBeUndefined();
+  });
+
+  it('stamps neatlogs.session.name on a root trace() even when sessionId is omitted', async () => {
+    await trace({ name: 'single_turn', sessionName: 'Quick Question' }, async () => 'ok');
+
+    const root = exporter.getFinishedSpans().find((s) => s.name === 'single_turn');
+    expect(root?.attributes[SESSION_ID_KEY]).toBeUndefined();
+    expect(root?.attributes[SESSION_NAME_KEY]).toBe('Quick Question');
+  });
+
+  it('stamps neatlogs.session.name on span({ sessionId, sessionName }) WORKFLOW root and skips nested child span()', async () => {
+    const childTool = span(
+      {
+        kind: 'TOOL',
+        name: 'lookupOrder',
+        sessionId: 'child_sess',
+        sessionName: 'Should Be Ignored',
+      },
+      () => 'order-1',
+    );
+    const workflow = span(
+      {
+        kind: 'WORKFLOW',
+        name: 'handleSupport',
+        sessionId: 'sess_support',
+        sessionName: 'Order Refund Chat',
+      },
+      () => childTool(),
+    );
+
+    expect(workflow()).toBe('order-1');
+
+    const spans = exporter.getFinishedSpans();
+    const root = spans.find((s) => s.name === 'handleSupport');
+    const child = spans.find((s) => s.name === 'lookupOrder');
+    expect(root?.attributes[SESSION_ID_KEY]).toBe('sess_support');
+    expect(root?.attributes[SESSION_NAME_KEY]).toBe('Order Refund Chat');
+    expect(child?.attributes[SESSION_ID_KEY]).toBeUndefined();
+    expect(child?.attributes[SESSION_NAME_KEY]).toBeUndefined();
+  });
+
+  it('stamps neatlogs.session.name onto auto-root only for standalone non-root trace()/span()', async () => {
+    await trace(
+      { name: 'standalone_trace_tool', kind: 'TOOL', sessionId: 's_tool_1', sessionName: 'Tool Session' },
+      async () => 'done',
+    );
+
+    const standaloneSpanTool = span(
+      { kind: 'TOOL', name: 'standalone_span_tool', sessionId: 's_tool_2', sessionName: 'Decorator Tool Session' },
+      () => 'ok',
+    );
+    standaloneSpanTool();
+
+    const spans = exporter.getFinishedSpans();
+    const traceTool = spans.find((s) => s.name === 'standalone_trace_tool');
+    const traceAutoRoot = spans.find((s) => s.spanContext().spanId === traceTool?.parentSpanId);
+    expect(traceAutoRoot?.attributes['neatlogs.auto_root']).toBe(true);
+    expect(traceAutoRoot?.attributes[SESSION_ID_KEY]).toBe('s_tool_1');
+    expect(traceAutoRoot?.attributes[SESSION_NAME_KEY]).toBe('Tool Session');
+    expect(traceTool?.attributes[SESSION_NAME_KEY]).toBeUndefined();
+
+    const decTool = spans.find((s) => s.name === 'standalone_span_tool');
+    const decAutoRoot = spans.find((s) => s.spanContext().spanId === decTool?.parentSpanId);
+    expect(decAutoRoot?.attributes['neatlogs.auto_root']).toBe(true);
+    expect(decAutoRoot?.attributes[SESSION_ID_KEY]).toBe('s_tool_2');
+    expect(decAutoRoot?.attributes[SESSION_NAME_KEY]).toBe('Decorator Tool Session');
+    expect(decTool?.attributes[SESSION_NAME_KEY]).toBeUndefined();
+  });
+
+  it('stamps identify({ sessionId, sessionName }) onto auto-root wrapOpenAI() root spans only', async () => {
+    const fakeResponse = {
+      id: 'chatcmpl-1',
+      model: 'gpt-4o',
+      choices: [{ message: { role: 'assistant', content: 'Hi!' }, finish_reason: 'stop' }],
+      usage: { prompt_tokens: 5, completion_tokens: 3, total_tokens: 8 },
+    };
+    const wrapped = wrapOpenAI({
+      chat: {
+        completions: {
+          create: async () => fakeResponse,
+        },
+      },
+    } as any);
+
+    await identify(
+      { sessionId: 'wrap_sess', sessionName: 'Wrapped OpenAI Chat' },
+      async () => {
+        // Bare wrapOpenAI() call: LLM span IS the trace root.
+        await wrapped.chat.completions.create({
+          model: 'gpt-4o',
+          messages: [{ role: 'user', content: 'Hello' }],
+        });
+
+        // Standalone non-root provider span: auto-root WORKFLOW gets sessionName, child TOOL does not.
+        const providerSpan = getProviderTracer('neatlogs.test').startSpan('provider.tool', {
+          attributes: { 'neatlogs.span.kind': 'TOOL' },
+        });
+        providerSpan.end();
+
+        // Nested wrapOpenAI() inside trace(): root trace gets sessionName, child LLM span does not.
+        await trace({ name: 'outer_with_wrap' }, async () => {
+          await wrapped.chat.completions.create({
+            model: 'gpt-4o',
+            messages: [{ role: 'user', content: 'Nested' }],
+          });
+        });
+      },
+    );
+
+    const spans = exporter.getFinishedSpans();
+    const llmSpans = spans.filter((s) => s.attributes['neatlogs.span.kind'] === 'LLM');
+    const bareLlm = llmSpans.find((s) => !s.parentSpanId);
+    const nestedLlm = llmSpans.find((s) => Boolean(s.parentSpanId));
+    expect(bareLlm?.attributes[SESSION_ID_KEY]).toBe('wrap_sess');
+    expect(bareLlm?.attributes[SESSION_NAME_KEY]).toBe('Wrapped OpenAI Chat');
+    expect(nestedLlm?.attributes[SESSION_ID_KEY]).toBeUndefined();
+    expect(nestedLlm?.attributes[SESSION_NAME_KEY]).toBeUndefined();
+
+    const outerTrace = spans.find((s) => s.name === 'outer_with_wrap');
+    expect(outerTrace?.attributes[SESSION_NAME_KEY]).toBe('Wrapped OpenAI Chat');
+
+    const providerTool = spans.find((s) => s.name === 'provider.tool');
+    const providerAutoRoot = spans.find((s) => s.spanContext().spanId === providerTool?.parentSpanId);
+    expect(providerAutoRoot?.attributes['neatlogs.auto_root']).toBe(true);
+    expect(providerAutoRoot?.attributes[SESSION_ID_KEY]).toBe('wrap_sess');
+    expect(providerAutoRoot?.attributes[SESSION_NAME_KEY]).toBe('Wrapped OpenAI Chat');
+    expect(providerTool?.attributes[SESSION_NAME_KEY]).toBeUndefined();
+  });
+
+  it('explicit per-call sessionName wins over identify() context in trace() and span()', async () => {
+    await identify({ sessionId: 'ctx_s', sessionName: 'Context Title' }, async () => {
+      await trace({ name: 'trace_override', sessionName: 'Trace Override' }, async () => 'ok');
+      const run = span(
+        { kind: 'WORKFLOW', name: 'span_override', sessionName: 'Span Override' },
+        () => 'ok',
+      );
+      run();
+    });
+
+    const spans = exporter.getFinishedSpans();
+    expect(spans.find((s) => s.name === 'trace_override')?.attributes[SESSION_NAME_KEY]).toBe('Trace Override');
+    expect(spans.find((s) => s.name === 'span_override')?.attributes[SESSION_NAME_KEY]).toBe('Span Override');
+  });
+
+  it('clears inherited sessionName when nested identify() switches to a new sessionId without sessionName', async () => {
+    expect(currentSessionName()).toBeUndefined();
+
+    await identify({ sessionId: 'parent_sess', sessionName: 'Parent Title' }, async () => {
+      expect(currentSessionName()).toBe('Parent Title');
+
+      await identify({ sessionId: 'child_sess' }, async () => {
+        expect(currentSessionId()).toBe('child_sess');
+        expect(currentSessionName()).toBeUndefined();
+        await trace({ name: 'child_session_turn' }, async () => 'ok');
+      });
+
+      // Outer sessionName is restored after nested identify() finishes.
+      expect(currentSessionId()).toBe('parent_sess');
+      expect(currentSessionName()).toBe('Parent Title');
+      await trace({ name: 'parent_session_turn' }, async () => 'ok');
+    });
+
+    expect(currentSessionName()).toBeUndefined();
+
+    const spans = exporter.getFinishedSpans();
+    const childTurn = spans.find((s) => s.name === 'child_session_turn');
+    const parentTurn = spans.find((s) => s.name === 'parent_session_turn');
+    expect(childTurn?.attributes[SESSION_ID_KEY]).toBe('child_sess');
+    expect(childTurn?.attributes[SESSION_NAME_KEY]).toBeUndefined();
+    expect(parentTurn?.attributes[SESSION_ID_KEY]).toBe('parent_sess');
+    expect(parentTurn?.attributes[SESSION_NAME_KEY]).toBe('Parent Title');
+  });
+
+  it('preserves sessionName when nested identify() omits sessionId or keeps the same sessionId', async () => {
+    await identify({ sessionId: 'sess_1', sessionName: 'Persistent Title', endUserId: 'u1' }, async () => {
+      await identify({ endUserId: 'u2' }, async () => {
+        expect(currentSessionId()).toBe('sess_1');
+        expect(currentSessionName()).toBe('Persistent Title');
+        expect(currentEndUserId()).toBe('u2');
+        await trace({ name: 'end_user_nested' }, async () => 'ok');
+      });
+
+      await identify({ sessionId: 'sess_1', endUserId: 'u3' }, async () => {
+        expect(currentSessionName()).toBe('Persistent Title');
+        await trace({ name: 'same_session_nested' }, async () => 'ok');
+      });
+
+      await identify({ sessionId: 'sess_2', sessionName: 'Explicit Child Title' }, async () => {
+        expect(currentSessionName()).toBe('Explicit Child Title');
+        await trace({ name: 'explicit_child_nested' }, async () => 'ok');
+      });
+    });
+
+    const spans = exporter.getFinishedSpans();
+    expect(spans.find((s) => s.name === 'end_user_nested')?.attributes[SESSION_NAME_KEY]).toBe('Persistent Title');
+    expect(spans.find((s) => s.name === 'same_session_nested')?.attributes[SESSION_NAME_KEY]).toBe('Persistent Title');
+    expect(spans.find((s) => s.name === 'explicit_child_nested')?.attributes[SESSION_NAME_KEY]).toBe('Explicit Child Title');
+  });
+
+  it('strips ASCII controls, C1 controls, and Unicode Bidi controls and collapses whitespace', () => {
+    const raw =
+      '  \u0000\u0007Hello\u001f\t\n\r   \u007f\u0080\u0085\u009fWorld' +
+      '\u061c\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069  \u00a0 !  ';
+    expect(sanitizeSessionName(raw)).toBe('Hello World !');
+  });
+
+  it('omits empty, whitespace-only, control-only, lone-surrogate-only, and non-string values fail-open', async () => {
+    const throwingObj = {
+      toString() {
+        throw new Error('should never be called');
+      },
+    };
+
+    expect(sanitizeSessionName('')).toBeUndefined();
+    expect(sanitizeSessionName('   \t\n\r  ')).toBeUndefined();
+    expect(sanitizeSessionName('\x00\x07\x7f\x80\x9f\u202e\u2066\u061c')).toBeUndefined();
+    expect(sanitizeSessionName('\uDC00\uD800')).toBeUndefined();
+    expect(sanitizeSessionName(null)).toBeUndefined();
+    expect(sanitizeSessionName(undefined)).toBeUndefined();
+    expect(sanitizeSessionName(123)).toBeUndefined();
+    expect(sanitizeSessionName(throwingObj)).toBeUndefined();
+
+    await expect(
+      trace({ name: 'whitespace_only', sessionId: 's_ws', sessionName: '   \t\n  ' }, async () => 'ok'),
+    ).resolves.toBe('ok');
+    await expect(
+      trace({ name: 'malformed_name', sessionId: 's_bad', sessionName: throwingObj as any }, async () => 'ok'),
+    ).resolves.toBe('ok');
+
+    const spans = exporter.getFinishedSpans();
+    expect(spans.find((s) => s.name === 'whitespace_only')?.attributes[SESSION_NAME_KEY]).toBeUndefined();
+    expect(spans.find((s) => s.name === 'malformed_name')?.attributes[SESSION_NAME_KEY]).toBeUndefined();
+  });
+
+  it('bounds to 255 Unicode code points without splitting 4-byte emoji surrogate pairs', () => {
+    const exactEmojis = '🚀'.repeat(MAX_SESSION_NAME_CODE_POINTS);
+    const exactResult = sanitizeSessionName(exactEmojis)!;
+    expect(Array.from(exactResult)).toHaveLength(255);
+    expect(exactResult.length).toBe(510);
+    expect(hasLoneSurrogate(exactResult)).toBe(false);
+
+    const overEmojis = '🚀'.repeat(260);
+    const overResult = sanitizeSessionName(overEmojis)!;
+    expect(Array.from(overResult)).toHaveLength(255);
+    expect(overResult).toBe(exactEmojis);
+    expect(hasLoneSurrogate(overResult)).toBe(false);
+
+    // Boundary where UTF-16 .slice(0, 255) would split the 255th code point (a 4-byte emoji).
+    const boundary = `${'a'.repeat(254)}🚀extra`;
+    const boundaryResult = sanitizeSessionName(boundary)!;
+    expect(boundaryResult).toBe(`${'a'.repeat(254)}🚀`);
+    expect(Array.from(boundaryResult)).toHaveLength(255);
+    expect(boundaryResult.length).toBe(256);
+    expect(hasLoneSurrogate(boundaryResult)).toBe(false);
+
+    // Pre-existing lone surrogates are dropped cleanly.
+    expect(sanitizeSessionName('hi\uD800there\uDC00!')).toBe('hithere!');
+
+    // 1 MiB strings are bounded cleanly without lone surrogates.
+    const oneMibAscii = sanitizeSessionName('a'.repeat(1_048_576))!;
+    expect(Array.from(oneMibAscii)).toHaveLength(255);
+    const oneMibEmoji = sanitizeSessionName(`a${'🚀'.repeat(524_288)}`)!;
+    expect(Array.from(oneMibEmoji)).toHaveLength(255);
+    expect(hasLoneSurrogate(oneMibEmoji)).toBe(false);
+  });
+
+  it('scrubs high-confidence secret tokens with [REDACTED] without false positives on normal titles', () => {
+    const jwt =
+      'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.' +
+      'eyJzdWIiOiIxMjM0NTY3ODkwIiwiZW1haWwiOiJ1c2VyQGV4YW1wbGUuY29tIiwicm9sZSI6ImFkbWluIiwib3JnIjoiYWNtZS1jb3JwIiwiZXhwIjoxOTk5OTk5OTk5LCJzY29wZSI6InJlYWQ6d3JpdGUifQ.' +
+      'a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6q7r8s9t0u1v2w3x4y5z6a7b8c9d0e1f2g3h4i5j6k7l8m9n0o1p2';
+    expect(jwt.length).toBeGreaterThan(255);
+
+    const cases: Array<[string, string]> = [
+      ['Key sk-1234567890abcdef1234 leaked', 'Key [REDACTED] leaked'],
+      ['Auth Bearer token_1234567890abcdef== here', 'Auth [REDACTED] here'],
+      ['Auth bearer token_1234567890abcdef here', 'Auth [REDACTED] here'],
+      [`Token ${jwt} end`, 'Token [REDACTED] end'],
+      ['Debug -----BEGIN RSA PRIVATE KEY----- issue', 'Debug [REDACTED] issue'],
+      [
+        'PEM -----BEGIN PRIVATE KEY-----\nMIIEvgIBADANBgkqhkiG9w0BAQEF\n-----END PRIVATE KEY----- done',
+        'PEM [REDACTED] done',
+      ],
+      ['nli_1234567890abcdef', '[REDACTED]'],
+      ['nlsa_1234567890abcdef', '[REDACTED]'],
+      ['nloa_1234567890abcdef', '[REDACTED]'],
+      ['nlor_1234567890abcdef', '[REDACTED]'],
+      ['nldc_1234567890abcdef', '[REDACTED]'],
+      ['nlpk_1234567890abcdef', '[REDACTED]'],
+      ['nlac_1234567890abcdef', '[REDACTED]'],
+      ['nlw_1234567890abcdef', '[REDACTED]'],
+      ['AWS AKIAIOSFODNN7EXAMPLE key', 'AWS [REDACTED] key'],
+      ['GH ghp_1234567890abcdef1234', 'GH [REDACTED]'],
+      ['GH gho_1234567890abcdef1234', 'GH [REDACTED]'],
+      ['GH ghu_1234567890abcdef1234', 'GH [REDACTED]'],
+      ['GH ghs_1234567890abcdef1234', 'GH [REDACTED]'],
+      ['GH ghr_1234567890abcdef1234', 'GH [REDACTED]'],
+      // Control char injected into a secret prefix is stripped before scrubbing.
+      ['Obfuscated sk-\u00001234567890abcdef1234 end', 'Obfuscated [REDACTED] end'],
+      // Normal hyphenated titles must NOT false-positive on `sk-`.
+      ['task-migration-2026-12-20', 'task-migration-2026-12-20'],
+      ['risk-assessment-2026-quarter-4', 'risk-assessment-2026-quarter-4'],
+    ];
+
+    for (const [input, expected] of cases) {
+      expect(sanitizeSessionName(input)).toBe(expected);
+    }
+
+    // Secret straddling the 255 code point boundary must not leak a raw prefix.
+    const straddling = `${'a'.repeat(240)} sk-1234567890abcdef1234`;
+    const scrubbed = sanitizeSessionName(straddling)!;
+    expect(scrubbed).not.toContain('sk-1234');
+    expect(scrubbed).toContain('[REDACTED]');
+    expect(Array.from(scrubbed).length).toBeLessThanOrEqual(255);
+  });
+
+  it('remains fail-open if span.setAttribute throws when stamping sessionName', () => {
+    const throwingSpan = {
+      setAttribute() {
+        throw new Error('span attribute failure');
+      },
+    } as any;
+
+    expect(() =>
+      applySessionAttributes(throwingSpan, 'sess_1', true, {
+        sessionName: 'Resilient Session',
+      }),
+    ).not.toThrow();
+  });
+
+  it('exposes sessionName on public IdentifyOptions, TraceOptions, and SpanOptions types', () => {
+    const idOpts: import('../../src/index.js').IdentifyOptions = {
+      sessionId: 's',
+      sessionName: 'Title',
+    };
+    const traceOpts: import('../../src/index.js').TraceOptions = {
+      name: 'turn',
+      sessionId: 's',
+      sessionName: 'Title',
+    };
+    const spanOpts: import('../../src/index.js').SpanOptions = {
+      kind: 'WORKFLOW',
+      sessionId: 's',
+      sessionName: 'Title',
+    };
+    expect([idOpts.sessionName, traceOpts.sessionName, spanOpts.sessionName]).toEqual([
+      'Title',
+      'Title',
+      'Title',
+    ]);
   });
 });
 
@@ -362,6 +755,7 @@ describe('span-processor identity fallback (framework roots)', () => {
     const tracer = fwProvider.getTracer('test');
     await identify({
       sessionId: 'conv_fw',
+      sessionName: 'Framework Session',
       parentSessionId: 'parent_fw',
       sessionFeatureName: 'agent_framework',
       sessionEntryPoint: 'worker',
@@ -379,6 +773,7 @@ describe('span-processor identity fallback (framework roots)', () => {
       .getFinishedSpans()
       .find((s) => s.name === 'openai_agents.trace');
     expect(root?.attributes[SESSION_ID_KEY]).toBe('conv_fw');
+    expect(root?.attributes[SESSION_NAME_KEY]).toBe('Framework Session');
     expect(root?.attributes[PARENT_SESSION_ID_KEY]).toBe('parent_fw');
     expect(root?.attributes[SESSION_FEATURE_NAME_KEY]).toBe('agent_framework');
     expect(root?.attributes[SESSION_ENTRY_POINT_KEY]).toBe('worker');
@@ -388,7 +783,7 @@ describe('span-processor identity fallback (framework roots)', () => {
   it('does not stamp identity on child spans', async () => {
     const { trace: otTrace, context: otCtx } = await import('@opentelemetry/api');
     const tracer = fwProvider.getTracer('test');
-    await identify({ sessionId: 'conv_fw' }, async () => {
+    await identify({ sessionId: 'conv_fw', sessionName: 'Framework Session' }, async () => {
       const root = tracer.startSpan('root2', {
         attributes: { 'openinference.span.kind': 'WORKFLOW' },
       });
@@ -400,6 +795,7 @@ describe('span-processor identity fallback (framework roots)', () => {
     });
     const child = fwExporter.getFinishedSpans().find((s) => s.name === 'child');
     expect(child?.attributes[SESSION_ID_KEY]).toBeUndefined();
+    expect(child?.attributes[SESSION_NAME_KEY]).toBeUndefined();
   });
 
   it('no-ops without an active identify()', async () => {

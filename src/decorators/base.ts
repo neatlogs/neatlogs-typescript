@@ -214,6 +214,7 @@ export function decorateSpan<TArgs extends any[], TReturn>(
     );
     if (autoRoot.root) {
       applySessionAttributes(autoRoot.root, opts.sessionId, true, {
+        sessionName: opts.sessionName,
         parentSessionId: opts.parentSessionId,
         sessionFeatureName: opts.sessionFeatureName,
         sessionEntryPoint: opts.sessionEntryPoint,
@@ -639,6 +640,7 @@ export function decorateSpan<TArgs extends any[], TReturn>(
         // Session/end-user identity (root span only; skipped on a non-root child).
         const spanIsRoot = isRoot && !autoRoot.root;
         applySessionAttributes(span, opts.sessionId, spanIsRoot, {
+          sessionName: opts.sessionName,
           parentSessionId: opts.parentSessionId,
           sessionFeatureName: opts.sessionFeatureName,
           sessionEntryPoint: opts.sessionEntryPoint,

@@ -623,6 +623,7 @@ describe('NeatlogsSpanProcessor', () => {
         parentSpanId: undefined,
         attributes: {
           'neatlogs.session.id': 'conversation-123',
+          'neatlogs.session.name': 'Billing Triage',
           'neatlogs.session.parent_id': 'conversation-parent',
           'neatlogs.session.feature.name': 'copilot',
           'neatlogs.session.entry_point': 'api',
@@ -635,6 +636,7 @@ describe('NeatlogsSpanProcessor', () => {
       await processor.forceFlush();
 
       expect(mockSetAttribute).toHaveBeenCalledWith('neatlogs.session.id', 'conversation-123');
+      expect(mockSetAttribute).toHaveBeenCalledWith('neatlogs.session.name', 'Billing Triage');
       expect(mockSetAttribute).toHaveBeenCalledWith(
         'neatlogs.session.parent_id',
         'conversation-parent',

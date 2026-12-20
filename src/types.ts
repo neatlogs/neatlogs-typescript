@@ -184,6 +184,8 @@ export interface SpanOptions {
    * backend groups traces by it; when absent it falls back to the trace id.
    */
   sessionId?: string;
+  /** Optional human-readable display name/title for this session. */
+  sessionName?: string;
   /** Optional immediate parent session. */
   parentSessionId?: string;
   /** Product feature that initiated this request. */
@@ -218,6 +220,8 @@ export interface TraceOptions {
   kind?: TraceSpanKind;
   /** Session this root trace belongs to. */
   sessionId?: string;
+  /** Optional human-readable display name/title for this session. */
+  sessionName?: string;
   /** Optional immediate parent session. */
   parentSessionId?: string;
   /** Product feature that initiated this request. */

@@ -94,6 +94,7 @@ const KNOWN_OPTION_KEYS = new Set([
   'mask',
   'attributes',
   'sessionId',
+  'sessionName',
   'parentSessionId',
   'sessionFeatureName',
   'sessionEntryPoint',
@@ -305,6 +306,7 @@ export async function trace<T>(
     version,
     mask,
     sessionId: sessionIdOption,
+    sessionName,
     parentSessionId,
     sessionFeatureName,
     sessionEntryPoint,
@@ -451,6 +453,7 @@ export async function trace<T>(
     // Session/end-user belong to the trace root only; skipped on a non-root span.
     const spanIsRoot = isRootTrace && !autoRoot.root;
     applySessionAttributes(span, sessionId, spanIsRoot, {
+      sessionName,
       parentSessionId,
       sessionFeatureName,
       sessionEntryPoint,
@@ -527,6 +530,7 @@ export async function trace<T>(
     : { root: undefined, ctx: parentContext };
   if (autoRoot.root) {
     applySessionAttributes(autoRoot.root, sessionId, true, {
+      sessionName,
       parentSessionId,
       sessionFeatureName,
       sessionEntryPoint,
