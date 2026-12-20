@@ -4,6 +4,7 @@
  * nested child spans do not carry it.
  */
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest';
+import { performance } from 'node:perf_hooks';
 import { NodeTracerProvider } from '@opentelemetry/sdk-trace-node';
 import {
   SimpleSpanProcessor,
@@ -499,6 +500,146 @@ describe('sessionName identity, reset rules, and sanitization', () => {
     expect(providerTool?.attributes[SESSION_NAME_KEY]).toBeUndefined();
   });
 
+  it('does not stamp root session attributes or auto-root on delayed provider calls after enclosing trace() ends', async () => {
+    const fakeResponse = {
+      id: 'chatcmpl-delayed',
+      model: 'gpt-4o',
+      choices: [{ message: { role: 'assistant', content: 'Late!' }, finish_reason: 'stop' }],
+      usage: { prompt_tokens: 4, completion_tokens: 2, total_tokens: 6 },
+    };
+    const wrapped = wrapOpenAI({
+      chat: {
+        completions: {
+          create: async () => fakeResponse,
+        },
+      },
+    } as any);
+
+    await identify(
+      { sessionId: 'delayed_sess', sessionName: 'Delayed Session Title' },
+      async () => {
+        let release!: () => void;
+        const gate = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        let delayedWork!: Promise<void>;
+
+        await trace({ name: 'enclosing_trace' }, async () => {
+          // Schedule async work bound to enclosing_trace's ALS context; it runs
+          // only after enclosing_trace has ended.
+          delayedWork = gate.then(async () => {
+            await wrapped.chat.completions.create({
+              model: 'gpt-4o',
+              messages: [{ role: 'user', content: 'After parent ended' }],
+            });
+            const toolSpan = getProviderTracer('neatlogs.test').startSpan('delayed.provider.tool', {
+              attributes: { 'neatlogs.span.kind': 'TOOL' },
+            });
+            toolSpan.end();
+          });
+        });
+
+        // enclosing_trace is now ended; trigger the delayed provider calls.
+        release();
+        await delayedWork;
+      },
+    );
+
+    const spans = exporter.getFinishedSpans();
+    const enclosing = spans.find((s) => s.name === 'enclosing_trace');
+    const delayedLlm = spans.find((s) => s.attributes['neatlogs.span.kind'] === 'LLM');
+    const delayedTool = spans.find((s) => s.name === 'delayed.provider.tool');
+
+    expect(enclosing?.attributes[SESSION_ID_KEY]).toBe('delayed_sess');
+    expect(enclosing?.attributes[SESSION_NAME_KEY]).toBe('Delayed Session Title');
+
+    expect(spans.some((s) => s.attributes['neatlogs.auto_root'])).toBe(false);
+
+    expect(delayedLlm?.parentSpanId).toBe(enclosing?.spanContext().spanId);
+    expect(delayedLlm?.spanContext().traceId).toBe(enclosing?.spanContext().traceId);
+    expect(delayedLlm?.attributes['neatlogs.auto_root']).toBeUndefined();
+    expect(delayedLlm?.attributes[SESSION_ID_KEY]).toBeUndefined();
+    expect(delayedLlm?.attributes[SESSION_NAME_KEY]).toBeUndefined();
+
+    expect(delayedTool?.parentSpanId).toBe(enclosing?.spanContext().spanId);
+    expect(delayedTool?.spanContext().traceId).toBe(enclosing?.spanContext().traceId);
+    expect(delayedTool?.attributes['neatlogs.auto_root']).toBeUndefined();
+    expect(delayedTool?.attributes[SESSION_ID_KEY]).toBeUndefined();
+    expect(delayedTool?.attributes[SESSION_NAME_KEY]).toBeUndefined();
+  });
+
+  it('does not inherit store sessionName when per-call sessionId overrides identify() sessionId', async () => {
+    await identify(
+      { sessionId: 'sess_parent', sessionName: 'Parent Title' },
+      async () => {
+        await trace({ name: 'trace_other_sess', sessionId: 'sess_other' }, async () => 'ok');
+        await trace({ name: 'trace_same_sess', sessionId: 'sess_parent' }, async () => 'ok');
+        await trace(
+          { name: 'trace_other_named', sessionId: 'sess_other', sessionName: 'Other Title' },
+          async () => 'ok',
+        );
+        await trace(
+          { name: 'trace_tool_other_sess', kind: 'TOOL', sessionId: 'sess_other' },
+          async () => 'ok',
+        );
+
+        const spanOther = span(
+          { kind: 'WORKFLOW', name: 'span_other_sess', sessionId: 'sess_other' },
+          () => 'ok',
+        );
+        const spanSame = span(
+          { kind: 'WORKFLOW', name: 'span_same_sess', sessionId: 'sess_parent' },
+          () => 'ok',
+        );
+        const spanToolOther = span(
+          { kind: 'TOOL', name: 'span_tool_other_sess', sessionId: 'sess_other' },
+          () => 'ok',
+        );
+        spanOther();
+        spanSame();
+        spanToolOther();
+      },
+    );
+
+    const spans = exporter.getFinishedSpans();
+
+    const traceOther = spans.find((s) => s.name === 'trace_other_sess');
+    expect(traceOther?.attributes[SESSION_ID_KEY]).toBe('sess_other');
+    expect(traceOther?.attributes[SESSION_NAME_KEY]).toBeUndefined();
+
+    const traceSame = spans.find((s) => s.name === 'trace_same_sess');
+    expect(traceSame?.attributes[SESSION_ID_KEY]).toBe('sess_parent');
+    expect(traceSame?.attributes[SESSION_NAME_KEY]).toBe('Parent Title');
+
+    const traceOtherNamed = spans.find((s) => s.name === 'trace_other_named');
+    expect(traceOtherNamed?.attributes[SESSION_ID_KEY]).toBe('sess_other');
+    expect(traceOtherNamed?.attributes[SESSION_NAME_KEY]).toBe('Other Title');
+
+    const traceToolOther = spans.find((s) => s.name === 'trace_tool_other_sess');
+    const traceToolAutoRoot = spans.find(
+      (s) => s.spanContext().spanId === traceToolOther?.parentSpanId,
+    );
+    expect(traceToolAutoRoot?.attributes['neatlogs.auto_root']).toBe(true);
+    expect(traceToolAutoRoot?.attributes[SESSION_ID_KEY]).toBe('sess_other');
+    expect(traceToolAutoRoot?.attributes[SESSION_NAME_KEY]).toBeUndefined();
+
+    const spanOther = spans.find((s) => s.name === 'span_other_sess');
+    expect(spanOther?.attributes[SESSION_ID_KEY]).toBe('sess_other');
+    expect(spanOther?.attributes[SESSION_NAME_KEY]).toBeUndefined();
+
+    const spanSame = spans.find((s) => s.name === 'span_same_sess');
+    expect(spanSame?.attributes[SESSION_ID_KEY]).toBe('sess_parent');
+    expect(spanSame?.attributes[SESSION_NAME_KEY]).toBe('Parent Title');
+
+    const spanToolOther = spans.find((s) => s.name === 'span_tool_other_sess');
+    const spanToolAutoRoot = spans.find(
+      (s) => s.spanContext().spanId === spanToolOther?.parentSpanId,
+    );
+    expect(spanToolAutoRoot?.attributes['neatlogs.auto_root']).toBe(true);
+    expect(spanToolAutoRoot?.attributes[SESSION_ID_KEY]).toBe('sess_other');
+    expect(spanToolAutoRoot?.attributes[SESSION_NAME_KEY]).toBeUndefined();
+  });
+
   it('explicit per-call sessionName wins over identify() context in trace() and span()', async () => {
     await identify({ sessionId: 'ctx_s', sessionName: 'Context Title' }, async () => {
       await trace({ name: 'trace_override', sessionName: 'Trace Override' }, async () => 'ok');
@@ -648,7 +789,7 @@ describe('sessionName identity, reset rules, and sanitization', () => {
       ['Auth Bearer token_1234567890abcdef== here', 'Auth [REDACTED] here'],
       ['Auth bearer token_1234567890abcdef here', 'Auth [REDACTED] here'],
       [`Token ${jwt} end`, 'Token [REDACTED] end'],
-      ['Debug -----BEGIN RSA PRIVATE KEY----- issue', 'Debug [REDACTED] issue'],
+      ['Debug -----BEGIN RSA PRIVATE KEY----- issue', 'Debug [REDACTED]'],
       [
         'PEM -----BEGIN PRIVATE KEY-----\nMIIEvgIBADANBgkqhkiG9w0BAQEF\n-----END PRIVATE KEY----- done',
         'PEM [REDACTED] done',
@@ -684,6 +825,83 @@ describe('sessionName identity, reset rules, and sanitization', () => {
     expect(scrubbed).not.toContain('sk-1234');
     expect(scrubbed).toContain('[REDACTED]');
     expect(Array.from(scrubbed).length).toBeLessThanOrEqual(255);
+  });
+
+  it('redacts secrets preceded by 2000+ whitespace/control chars and unclosed PEM blocks without leaks', () => {
+    const syntheticJwt =
+      ['eyJ', 'hbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9'].join('') +
+      '.' +
+      ['eyJ', 'zdWIiOiIxMjM0NTY3ODkwIiwidGVuYW50IjoiYWNtZSJ9'].join('') +
+      '.' +
+      'sig_' +
+      '9'.repeat(24);
+    const syntheticApiKey = 'sk-' + 'proj-' + 'a'.repeat(24);
+    const leadingPadding = '\n'.repeat(1000) + ' '.repeat(800) + '\u0000\u001f\u202e'.repeat(100);
+
+    const paddedJwt = sanitizeSessionName(`${leadingPadding}${syntheticJwt}`);
+    expect(paddedJwt).toBe('[REDACTED]');
+    expect(paddedJwt).not.toContain('eyJ');
+
+    const paddedApiKey = sanitizeSessionName(`${leadingPadding}${syntheticApiKey}`);
+    expect(paddedApiKey).toBe('[REDACTED]');
+    expect(paddedApiKey).not.toContain('sk-');
+
+    const paddedBoth = sanitizeSessionName(`${leadingPadding}${syntheticJwt} ${syntheticApiKey}`);
+    expect(paddedBoth).toBe('[REDACTED] [REDACTED]');
+    expect(paddedBoth).not.toContain('eyJ');
+    expect(paddedBoth).not.toContain('sk-');
+
+    // Secret straddling the 65_536 raw-unit scan ceiling must still be completely redacted.
+    const boundaryRawSecret = sanitizeSessionName(`${' '.repeat(65_530)}${syntheticApiKey}`);
+    expect(boundaryRawSecret).toBe('[REDACTED]');
+
+    // Secret straddling the 1024 cleaned-unit ceiling after a long JWT must still be redacted.
+    const longJwt =
+      'eyJ' + 'a'.repeat(400) + '.' + 'b'.repeat(400) + '.' + 'c'.repeat(50);
+    const boundaryCleanedSecret = sanitizeSessionName(
+      `${longJwt} ${'x'.repeat(165)} ${syntheticApiKey}`,
+    )!;
+    expect(boundaryCleanedSecret).toBe(`[REDACTED] ${'x'.repeat(165)} [REDACTED]`);
+    expect(boundaryCleanedSecret).not.toContain('sk-');
+
+    // Oversized JWT (> 1536 chars) truncated mid-payload must never leak header/payload.
+    const oversizedJwt =
+      'eyJ' + 'a'.repeat(40) + '.' + 'b'.repeat(2000) + '.' + 'c'.repeat(40);
+    expect(sanitizeSessionName(`Auth ${oversizedJwt}`)).toBe('Auth [REDACTED]');
+
+    // Control-char flooding inside a secret prefix at the raw ceiling must never leak the prefix.
+    const floodedPrefix =
+      ' '.repeat(65_520) + 'sk-' + 'proj-1234567' + '\u0000'.repeat(10_000) + '8901234567890';
+    expect(sanitizeSessionName(floodedPrefix)).toBeUndefined();
+
+    // Unclosed PEM private key (no END line) must redact header AND key body completely.
+    const unclosedPem = '-----BEGIN ' + 'RSA PRIVATE KEY----- ' + 'MIIJ'.repeat(12);
+    const scrubbedUnclosedPem = sanitizeSessionName(unclosedPem);
+    expect(scrubbedUnclosedPem).toBe('[REDACTED]');
+    expect(scrubbedUnclosedPem).not.toContain('MIIJ');
+    expect(scrubbedUnclosedPem).not.toContain('BEGIN');
+
+    const prefixedUnclosedPem = sanitizeSessionName(`Title ${unclosedPem}`);
+    expect(prefixedUnclosedPem).toBe('Title [REDACTED]');
+    expect(prefixedUnclosedPem).not.toContain('MIIJ');
+  });
+
+  it('handles 1 MiB pure-whitespace and 1 MiB repeated text in under 20 ms fail-open', () => {
+    const oneMibWhitespace = ' '.repeat(1_048_576);
+    const oneMibRepeatedText = 'hello world '.repeat(87_382);
+
+    const wsStart = performance.now();
+    const wsResult = sanitizeSessionName(oneMibWhitespace);
+    const wsElapsedMs = performance.now() - wsStart;
+    expect(wsResult).toBeUndefined();
+    expect(wsElapsedMs).toBeLessThan(20);
+
+    const textStart = performance.now();
+    const textResult = sanitizeSessionName(oneMibRepeatedText);
+    const textElapsedMs = performance.now() - textStart;
+    expect(textResult).toBeDefined();
+    expect(Array.from(textResult!).length).toBeLessThanOrEqual(255);
+    expect(textElapsedMs).toBeLessThan(20);
   });
 
   it('remains fail-open if span.setAttribute throws when stamping sessionName', () => {
@@ -805,5 +1023,41 @@ describe('span-processor identity fallback (framework roots)', () => {
       .end();
     const root = fwExporter.getFinishedSpans().find((s) => s.name === 'bare');
     expect(root?.attributes[SESSION_ID_KEY]).toBeUndefined();
+  });
+
+  it('clears onStart-stamped store sessionName when trace() overrides sessionId', async () => {
+    _setNeatlogsProvider(fwProvider);
+    try {
+      await identify({ sessionId: 'sess_parent', sessionName: 'Parent Title' }, async () => {
+        await trace({ name: 'sp_other', sessionId: 'sess_other' }, async () => 'ok');
+        await trace({ name: 'sp_same', sessionId: 'sess_parent' }, async () => 'ok');
+      });
+      await fwProvider.forceFlush();
+    } finally {
+      _setNeatlogsProvider(provider);
+    }
+
+    const spans = fwExporter.getFinishedSpans();
+    const spOther = spans.find((s) => s.name === 'sp_other');
+    const spOtherMarker = spans.find(
+      (s) =>
+        s.name === 'neatlogs.trace.complete' &&
+        s.spanContext().traceId === spOther?.spanContext().traceId,
+    );
+    expect(spOther?.attributes[SESSION_ID_KEY]).toBe('sess_other');
+    expect(spOther?.attributes[SESSION_NAME_KEY]).toBeUndefined();
+    expect(spOtherMarker?.attributes[SESSION_ID_KEY]).toBe('sess_other');
+    expect(spOtherMarker?.attributes[SESSION_NAME_KEY]).toBeUndefined();
+
+    const spSame = spans.find((s) => s.name === 'sp_same');
+    const spSameMarker = spans.find(
+      (s) =>
+        s.name === 'neatlogs.trace.complete' &&
+        s.spanContext().traceId === spSame?.spanContext().traceId,
+    );
+    expect(spSame?.attributes[SESSION_ID_KEY]).toBe('sess_parent');
+    expect(spSame?.attributes[SESSION_NAME_KEY]).toBe('Parent Title');
+    expect(spSameMarker?.attributes[SESSION_ID_KEY]).toBe('sess_parent');
+    expect(spSameMarker?.attributes[SESSION_NAME_KEY]).toBe('Parent Title');
   });
 });

@@ -171,10 +171,10 @@ class AutoRootTracer implements Tracer {
 
     // Parent from our private context, never the foreign global.
     const ctx = context ?? getNeatlogsParentContext();
-    const parent = otelTrace.getSpan(ctx);
+    const parentSpanContext = otelTrace.getSpanContext(ctx);
     const hasParent =
-      parent !== undefined &&
-      (parent.isRecording() || parent.spanContext().isRemote === true);
+      parentSpanContext !== undefined &&
+      otelTrace.isSpanContextValid(parentSpanContext);
     const isParentless = !hasParent;
     const needsRoot =
       autoRootEnabled() &&
