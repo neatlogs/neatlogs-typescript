@@ -126,9 +126,16 @@ class NeatlogsCallbackHandler {
     parentRunId?: string,
     tags?: string[],
     metadata?: Record<string, any>,
+    _runType?: string,
+    runName?: string,
   ): Promise<void> {
     const tracer = getNeatlogsTracer(TRACER_NAME);
-    const name = serialized?.name ?? serialized?.id?.at(-1) ?? 'chain';
+    const className = serialized?.name ?? serialized?.id?.at(-1);
+    // runName is the run's own name: runName in the config, a graph's compile({ name }) ("LangGraph"
+    // by default), or the LangGraph node name. The serialized class alone is CompiledStateGraph or
+    // RunnableSequence for every graph and node.
+    const chosen = runName && runName !== className ? runName : undefined;
+    const name = chosen ?? className ?? 'chain';
 
     const parentCtx = this._startCtx(parentRunId, runId, 'chain');
 
@@ -140,7 +147,7 @@ class NeatlogsCallbackHandler {
     if (inputs) attrs['input.value'] = safeStringify(inputs);
     if (tags?.length) attrs['neatlogs.tags'] = tags.join(',');
 
-    const span = tracer.startSpan(`langchain.chain.${name}`, { attributes: attrs }, parentCtx);
+    const span = tracer.startSpan(chosen ?? `langchain.chain.${name}`, { attributes: attrs }, parentCtx);
     this._spans.set(runId, span);
   }
 
