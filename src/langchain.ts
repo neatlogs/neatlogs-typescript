@@ -323,6 +323,14 @@ class NeatlogsCallbackHandler {
     if (prompt != null) span.setAttribute('neatlogs.llm.token_count.prompt', prompt);
     if (completion != null) span.setAttribute('neatlogs.llm.token_count.completion', completion);
     if (total != null) span.setAttribute('neatlogs.llm.token_count.total', total);
+    const cacheRead = usage?.cache_read_input_tokens ?? usage?.prompt_tokens_details?.cached_tokens
+      ?? usage?.input_tokens_details?.cached_tokens ?? meta?.input_token_details?.cache_read;
+    const cacheWrite = usage?.cache_creation_input_tokens ?? meta?.input_token_details?.cache_creation;
+    const reasoning = usage?.completion_tokens_details?.reasoning_tokens
+      ?? usage?.output_tokens_details?.reasoning_tokens ?? meta?.output_token_details?.reasoning;
+    if (cacheRead != null) span.setAttribute('neatlogs.llm.token_count.cache_read', cacheRead);
+    if (cacheWrite != null) span.setAttribute('neatlogs.llm.token_count.cache_write', cacheWrite);
+    if (reasoning != null) span.setAttribute('neatlogs.llm.token_count.reasoning', reasoning);
 
     span.setStatus({ code: SpanStatusCode.OK });
     this._endRun(runId, span);

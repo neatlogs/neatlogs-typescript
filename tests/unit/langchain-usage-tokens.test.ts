@@ -37,6 +37,9 @@ async function tokensFor(llmOutput: any, message?: AIMessage): Promise<Record<st
     prompt: attrs['neatlogs.llm.token_count.prompt'],
     completion: attrs['neatlogs.llm.token_count.completion'],
     total: attrs['neatlogs.llm.token_count.total'],
+    cacheRead: attrs['neatlogs.llm.token_count.cache_read'],
+    cacheWrite: attrs['neatlogs.llm.token_count.cache_write'],
+    reasoning: attrs['neatlogs.llm.token_count.reasoning'],
   };
 }
 
@@ -59,5 +62,27 @@ describe('langchainHandler token usage', () => {
   it('keeps snake_case prompt_tokens/completion_tokens working', async () => {
     expect(await tokensFor({ usage: { prompt_tokens: 5, completion_tokens: 2, total_tokens: 7 } }))
       .toEqual({ prompt: 5, completion: 2, total: 7 });
+  });
+
+  it('reads cached and reasoning tokens from the message', async () => {
+    const msg = new AIMessage({ content: 'hi', usage_metadata: {
+      input_tokens: 100, output_tokens: 40, total_tokens: 140,
+      input_token_details: { cache_read: 64, cache_creation: 8 }, output_token_details: { reasoning: 32 },
+    } });
+    expect(await tokensFor({ tokenUsage: { promptTokens: 100, completionTokens: 40, totalTokens: 140 } }, msg))
+      .toEqual({ prompt: 100, completion: 40, total: 140, cacheRead: 64, cacheWrite: 8, reasoning: 32 });
+  });
+
+  it('reads OpenAI nested cached and reasoning tokens', async () => {
+    expect(await tokensFor({ usage: {
+      prompt_tokens: 100, completion_tokens: 40, total_tokens: 140,
+      prompt_tokens_details: { cached_tokens: 64 }, completion_tokens_details: { reasoning_tokens: 32 },
+    } })).toMatchObject({ cacheRead: 64, reasoning: 32 });
+  });
+
+  it('reads Anthropic cache tokens', async () => {
+    expect(await tokensFor({ usage: {
+      input_tokens: 12, output_tokens: 4, cache_read_input_tokens: 64, cache_creation_input_tokens: 8,
+    } })).toMatchObject({ cacheRead: 64, cacheWrite: 8 });
   });
 });
