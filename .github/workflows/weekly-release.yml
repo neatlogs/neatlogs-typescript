@@ -32,7 +32,7 @@ jobs:
       version: ${{ steps.plan.outputs.version }}
       published: ${{ steps.plan.outputs.published }}
       bump: ${{ steps.plan.outputs.bump }}
-      retry_tag: ${{ steps.plan.outputs.retry_tag }}
+      source: ${{ steps.plan.outputs.source }}
     steps:
       # actions/checkout v4.4.0
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -51,7 +51,7 @@ jobs:
         run: |
           set -euo pipefail
           node scripts/weekly-release.mjs | tee "$RUNNER_TEMP/release-plan.json"
-          for field in action version published bump retry_tag; do
+          for field in action version published bump source; do
             echo "$field=$(jq -r ".$field // empty" "$RUNNER_TEMP/release-plan.json")" >> "$GITHUB_OUTPUT"
           done
 
@@ -122,12 +122,14 @@ jobs:
     if: needs.plan.outputs.action == 'publish' && needs.plan.outputs.bump != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    outputs:
+      checksum: ${{ steps.checksum.outputs.checksum }}
     steps:
       # actions/checkout v4.4.0
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          # An unpublished tagged release is retried from its exact source.
-          ref: ${{ needs.plan.outputs.retry_tag || github.sha }}
+          # The merged commit, or the tagged one when an earlier release is retried.
+          ref: ${{ needs.plan.outputs.source }}
           persist-credentials: false
 
       # actions/setup-node v4.4.0
@@ -148,6 +150,18 @@ jobs:
           # The published artifact must come from the exact tagged source tree.
           git diff --exit-code
 
+      - name: Record what was built
+        id: checksum
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.plan.outputs.version }}
+          RELEASE_SOURCE: ${{ needs.plan.outputs.source }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$RELEASE_SOURCE"
+          cd "$RUNNER_TEMP/npm-package"
+          echo "checksum=$(sha256sum "neatlogs-${RELEASE_VERSION}.tgz")" | tee -a "$GITHUB_OUTPUT"
+
       - name: Hand the tested tarball to the publish job
         # actions/upload-artifact v4.6.2
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
@@ -167,7 +181,6 @@ jobs:
       # actions/checkout v4.4.0
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          ref: ${{ needs.plan.outputs.retry_tag || github.sha }}
           fetch-depth: 0
           persist-credentials: false
 
@@ -180,29 +193,22 @@ jobs:
           private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
           permission-contents: write
 
-      - name: Tag the exact release source
+      - name: Tag the commit that was built
         shell: bash
         env:
           RELEASE_TOKEN: ${{ steps.release-token.outputs.token }}
           RELEASE_VERSION: ${{ needs.plan.outputs.version }}
+          RELEASE_SOURCE: ${{ needs.plan.outputs.source }}
         run: |
           set -euo pipefail
           git config user.name 'neatlogs-release[bot]'
           git config user.email 'neatlogs-release[bot]@users.noreply.github.com'
           git remote set-url origin "https://x-access-token:${RELEASE_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
-          tag="v${RELEASE_VERSION}"
-          if git rev-parse --verify "refs/tags/${tag}^{commit}" >/dev/null 2>&1; then
-            test "$(git rev-list -n 1 "$tag")" = "$(git rev-parse HEAD)" || {
-              echo "Existing ${tag} points to another commit" >&2; exit 1;
-            }
-          else
-            git tag -a "$tag" -m "Release ${RELEASE_VERSION}"
-          fi
-          git push origin "refs/tags/${tag}"
+          scripts/release/tag-release.sh "v${RELEASE_VERSION}" "$RELEASE_SOURCE" "Release ${RELEASE_VERSION}"
 
   publish:
     name: Publish to npm
-    needs: [plan, tag]
+    needs: [plan, build, tag]
     runs-on: ubuntu-latest
     timeout-minutes: 20
     environment:
@@ -229,12 +235,17 @@ jobs:
         # so a provenance statement could name the wrong source.
         env:
           NPM_CONFIG_PROVENANCE: 'false'
+          CHECKSUM: ${{ needs.build.outputs.checksum }}
+          RELEASE_VERSION: ${{ needs.plan.outputs.version }}
         shell: bash
         run: |
           set -euo pipefail
-          tarballs=(npm-package/*.tgz)
-          test "${#tarballs[@]}" -eq 1 && test -f "${tarballs[0]}"
-          npm publish "./${tarballs[0]}" --access public --ignore-scripts
+          cd npm-package
+          tarball="neatlogs-${RELEASE_VERSION}.tgz"
+          test "$(ls)" = "$tarball"
+          sha256sum --check --strict <<<"$CHECKSUM"
+          test "$(tar -xOf "$tarball" package/package.json | jq -r '"\(.name)@\(.version)"')" = "neatlogs@${RELEASE_VERSION}"
+          npm publish "./$tarball" --access public --ignore-scripts
 
       - name: Verify the published version
         shell: bash

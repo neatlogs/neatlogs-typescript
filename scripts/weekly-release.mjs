@@ -99,6 +99,8 @@ function packageMetadataChanged(sourceCommit) {
   return JSON.stringify(previous) !== JSON.stringify(current);
 }
 
+// `source` is the exact commit to build and tag. It is a commit, never a tag
+// name, so every job works on the same code even if a tag changes meanwhile.
 async function plan() {
   const current = packageJson.version;
   const currentParts = parseVersion(current, 'package.json version');
@@ -107,16 +109,15 @@ async function plan() {
   if (comparison < 0) throw new Error(`source ${current} is behind npm ${published.version}`);
   if (comparison > 0) {
     if (published.versions[current]) throw new Error(`${current} is already published under another npm dist-tag`);
-    const retryTag = `v${current}`;
-    const tagged = spawnSync('git', ['rev-parse', '--verify', `refs/tags/${retryTag}^{commit}`], {
+    const tagged = spawnSync('git', ['rev-parse', '--verify', `refs/tags/v${current}^{commit}`], {
       cwd: root, encoding: 'utf8',
     });
-    if (tagged.status === 0) {
-      command('git', ['merge-base', '--is-ancestor', tagged.stdout.trim(), 'HEAD']);
-    }
+    const retry = tagged.status === 0;
+    const source = retry ? tagged.stdout.trim() : git('rev-parse', 'HEAD');
+    if (retry) command('git', ['merge-base', '--is-ancestor', source, 'HEAD']);
     return {
       action: 'publish', version: current, published: published.version,
-      bump: false, retry_tag: tagged.status === 0 ? retryTag : '',
+      bump: false, retry, source,
     };
   }
 
@@ -144,7 +145,7 @@ async function main() {
   }
   const result = await plan();
   // A failed upload is retried from its exact tag even if main has since moved.
-  if (result.retry_tag) {
+  if (result.retry) {
     console.log(JSON.stringify(result));
     return;
   }
