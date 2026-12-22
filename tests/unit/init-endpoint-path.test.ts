@@ -35,7 +35,12 @@ describe('resolveIngestBaseUrl', () => {
     }
   });
 
-  it('still throws on a malformed endpoint', () => {
-    expect(() => resolveIngestBaseUrl('not a url')).toThrow();
+  it('names the working addresses when the endpoint is malformed', () => {
+    for (const endpoint of ['not a url', 'ingest.neatlogs.com', 'ftp://ingest.neatlogs.com']) {
+      expect(() => resolveIngestBaseUrl(endpoint)).toThrow(NeatlogsConfigurationError);
+      expect(() => resolveIngestBaseUrl(endpoint)).toThrow(
+        /https:\/\/ingest\.neatlogs\.com \(US\) or https:\/\/eu\.ingest\.neatlogs\.com \(EU\)/,
+      );
+    }
   });
 });

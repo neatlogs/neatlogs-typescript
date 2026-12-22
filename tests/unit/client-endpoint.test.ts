@@ -37,4 +37,8 @@ describe("Client endpoint", () => {
       await client.shutdown();
     }
   });
+
+  it.each(["not a url", "https://collector.example.test/otel"])("rejects %s with a clear configuration error", (endpoint) => {
+    expect(() => new Client({ apiKey: "test-key", workflowName: "endpoint-test", endpoint })).toThrow(/NEATLOGS_ENDPOINT/);
+  });
 });

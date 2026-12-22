@@ -40,6 +40,7 @@ import {
   getActiveNeatlogsSpan,
   getNeatlogsActiveContext,
   getNeatlogsParentContext,
+  getCurrentTraceRoot,
   getNeatlogsRootSpan,
   getNeatlogsTracer,
   withNeatlogsSpan,
@@ -239,7 +240,7 @@ export function _finalizePromptCapture(
  */
 export function setTraceOutput(value: unknown): void {
   try {
-    const span = getNeatlogsRootSpan() ?? getActiveNeatlogsSpan();
+    const span = getCurrentTraceRoot();
     if (!span) return;
     const captured = captureMedia(
       span,
@@ -263,7 +264,7 @@ export function setTraceOutput(value: unknown): void {
  */
 export function setTraceInput(value: unknown): void {
   try {
-    const span = getNeatlogsRootSpan() ?? getActiveNeatlogsSpan();
+    const span = getCurrentTraceRoot();
     if (!span) return;
     const captured = captureMedia(
       span,

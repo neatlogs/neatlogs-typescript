@@ -11,7 +11,7 @@
 
 import { trace, SpanStatusCode, type Span, type Context } from '@opentelemetry/api';
 import { maybeOpenAutoRoot, endAutoRoot } from './core/auto-root.js';
-import { getNeatlogsTracer, getNeatlogsBaseContext } from './core/provider.js';
+import { getNeatlogsTracer, getNeatlogsBaseContext, registerCallbackRootLookup } from './core/provider.js';
 import { captureMedia } from './core/media.js';
 import { markCancelled, recordFailure } from './core/span-outcome.js';
 import { DEFAULT_MAX_STREAM_CAPTURE_BYTES, utf8ByteLength } from './constants.js';
@@ -26,7 +26,21 @@ export interface LangchainHandlerOptions {
   workflowName?: string;
 }
 
+// LangChain keeps the running step's config in this shared storage, including its callback manager.
+const LANGCHAIN_STORAGE = Symbol.for('ls:tracing_async_local_storage');
+const LANGCHAIN_CONFIG = Symbol.for('lc:child_config');
+
+/** The trace root of the LangChain step this code runs in, when one of our handlers traces it. */
+function currentLangchainRoot(): Span | undefined {
+  const callbacks = (globalThis as any)[LANGCHAIN_STORAGE]?.getStore?.()?.extra?.[LANGCHAIN_CONFIG]?.callbacks;
+  const runId = callbacks?.getParentRunId?.();
+  if (!runId || !Array.isArray(callbacks.handlers)) return undefined;
+  const handler = callbacks.handlers.find((item: unknown) => item instanceof NeatlogsCallbackHandler);
+  return handler?.rootOf(runId);
+}
+
 export function langchainHandler(opts?: LangchainHandlerOptions): any {
+  registerCallbackRootLookup(currentLangchainRoot);
   return new NeatlogsCallbackHandler(opts);
 }
 
@@ -36,6 +50,8 @@ export function langchainHandler(opts?: LangchainHandlerOptions): any {
 
 class NeatlogsCallbackHandler {
   name = 'neatlogs';
+  // Record a step before its code runs, so setTraceInput() inside it finds the trace.
+  awaitHandlers = true;
   private _spans: Map<string, Span> = new Map();
   // Auto-root spans keyed by the run-id of the child that triggered them.
   private _autoRoots: Map<string, Span> = new Map();
@@ -44,6 +60,13 @@ class NeatlogsCallbackHandler {
   // Streamed tokens per LLM run-id, for a call that ends without handleLLMEnd.
   private _tokens: Map<string, { parts: string[]; bytes: number }> = new Map();
   private _workflowName: string | undefined;
+
+  // The trace root each live run belongs to.
+  private _roots: Map<string, Span> = new Map();
+
+  rootOf(runId: string): Span | undefined {
+    return this._roots.get(runId);
+  }
 
   constructor(opts?: LangchainHandlerOptions) {
     this._workflowName = opts?.workflowName;
@@ -75,6 +98,11 @@ class NeatlogsCallbackHandler {
     return ctx;
   }
 
+  private _open(parentRunId: string | undefined, runId: string, span: Span): void {
+    this._spans.set(runId, span);
+    this._roots.set(runId, (parentRunId && this._roots.get(parentRunId)) || this._autoRoots.get(runId) || span);
+  }
+
   private _endAutoRoot(runId: string): void {
     const root = this._autoRoots.get(runId);
     if (root) {
@@ -87,6 +115,7 @@ class NeatlogsCallbackHandler {
     this._cancelOpenChildren(runId);
     span.end();
     this._spans.delete(runId);
+    this._roots.delete(runId);
     this._tokens.delete(runId);
     this._endAutoRoot(runId);
   }
@@ -148,7 +177,7 @@ class NeatlogsCallbackHandler {
     if (tags?.length) attrs['neatlogs.tags'] = tags.join(',');
 
     const span = tracer.startSpan(chosen ?? `langchain.chain.${name}`, { attributes: attrs }, parentCtx);
-    this._spans.set(runId, span);
+    this._open(parentRunId, runId, span);
   }
 
   async handleChainEnd(
@@ -207,7 +236,7 @@ class NeatlogsCallbackHandler {
     }
 
     const span = tracer.startSpan('langchain.llm', { attributes: attrs }, parentCtx);
-    this._spans.set(runId, span);
+    this._open(parentRunId, runId, span);
   }
 
   async handleChatModelStart(
@@ -245,7 +274,7 @@ class NeatlogsCallbackHandler {
     }
 
     const span = tracer.startSpan('langchain.chat_model', { attributes: attrs }, parentCtx);
-    this._spans.set(runId, span);
+    this._open(parentRunId, runId, span);
   }
 
   async handleLLMEnd(
@@ -358,7 +387,7 @@ class NeatlogsCallbackHandler {
     if (toolCallId) attrs['neatlogs.tool_call.id'] = toolCallId;
 
     const span = tracer.startSpan(`langchain.tool.${name}`, { attributes: attrs }, parentCtx);
-    this._spans.set(runId, span);
+    this._open(parentRunId, runId, span);
   }
 
   async handleToolEnd(
@@ -404,7 +433,7 @@ class NeatlogsCallbackHandler {
     };
 
     const span = tracer.startSpan(`langchain.retriever.${name}`, { attributes: attrs }, parentCtx);
-    this._spans.set(runId, span);
+    this._open(parentRunId, runId, span);
   }
 
   async handleRetrieverEnd(

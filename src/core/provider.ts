@@ -202,6 +202,24 @@ export function getNeatlogsRootSpan(): Span | undefined {
     | undefined;
 }
 
+const callbackRootLookups = new Set<() => Span | undefined>();
+
+/** @internal Lets a callback integration name the trace root of the code running now. */
+export function registerCallbackRootLookup(lookup: () => Span | undefined): void {
+  callbackRootLookups.add(lookup);
+}
+
+/** The root of the current trace, whether a span API or a callback handler opened it. */
+export function getCurrentTraceRoot(): Span | undefined {
+  const root = getNeatlogsRootSpan() ?? getActiveNeatlogsSpan();
+  if (root) return root;
+  for (const lookup of callbackRootLookups) {
+    const found = lookup();
+    if (found) return found;
+  }
+  return undefined;
+}
+
 /**
  * Build a parent context that cannot contain a foreign provider's span.
  *
