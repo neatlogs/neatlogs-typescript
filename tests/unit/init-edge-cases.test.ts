@@ -203,7 +203,7 @@ describe('init() edge cases', () => {
         disableExport: true,
         endpoint: 'https://custom.neatlogs.com/api/data/v4/batch',
       }),
-    ).rejects.toThrow('endpoint must be a base URL or an OTLP traces URL ending in /v1/traces.');
+    ).rejects.toThrow('endpoint is not valid');
   });
 
   it('with custom endpoint parses base URL correctly', async () => {
