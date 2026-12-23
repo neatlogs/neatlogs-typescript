@@ -429,7 +429,8 @@ export class HttpUploadAuthority implements UploadAuthority {
   private readonly maxAttempts: number;
 
   constructor(options: HttpUploadAuthorityOptions) {
-    this.baseUrl = new URL(options.baseUrl).origin;
+    const base = new URL(options.baseUrl);
+    this.baseUrl = base.origin + base.pathname.replace(/\/+$/, "").replace(/\/v1\/traces$/, "");
     this.apiKey = options.apiKey.trim();
     if (!this.apiKey) throw new TypeError("apiKey is required for upload authority");
     const fetchImpl = options.fetch ?? globalThis.fetch;
