@@ -22,7 +22,7 @@ const localConflict = z.object({
 }).strict();
 type LocalConflict = z.infer<typeof localConflict>;
 export class LocalRunApiError extends Error {
-  constructor(message: string, readonly status?: number, readonly code?: string, readonly details?: LocalConflict) {
+  constructor(message: string, readonly status?: number, readonly code?: string, readonly details?: LocalConflict, readonly timedOut = false) {
     super(message); this.name = 'LocalRunApiError';
   }
 }
@@ -91,7 +91,8 @@ export class LocalRunApi {
       }
     } catch (error) {
       if (error instanceof LocalRunApiError) throw error;
-      throw new LocalRunApiError(controller.signal.aborted ? 'Run API request timed out.' : 'Run API request failed.', undefined, 'RUN_API_TRANSPORT_FAILURE');
+      const timedOut = controller.signal.aborted;
+      throw new LocalRunApiError(timedOut ? 'Run API request timed out.' : 'Run API request failed.', undefined, 'RUN_API_TRANSPORT_FAILURE', undefined, timedOut);
     } finally { clearTimeout(timer); }
   }
   async register(input: {

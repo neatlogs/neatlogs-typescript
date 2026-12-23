@@ -313,11 +313,29 @@ async function runEvalLocked(options: RunEvalOptions): Promise<EvalResult> {
     }
     const errors = Math.max(status.failedCount, Object.values(state.slots).filter(slot => slot.rejection || slot.body?.error).length);
     const deadline = Date.now() + timeout;
+    // Polling ends at the deadline with the last result read. The wait that reaches the deadline is
+    // the last one, even when its timer fires early, and a read the deadline cuts short is dropped.
+    // A read that fails any other way still raises.
+    const poll = async <T>(read: (requestTimeout: number) => Promise<T>): Promise<T | undefined> => {
+      const remaining = deadline - Date.now();
+      await new Promise(resolve => setTimeout(resolve, Math.min(1000, remaining)));
+      if (remaining <= 1000) return undefined;
+      let failed = false;
+      try {
+        return (await recoverRunRequest(requestTimeout => read(requestTimeout).catch((error: unknown) => {
+          failed ||= !(error instanceof LocalRunApiError && error.timedOut);
+          throw error;
+        }), deadline)).data;
+      } catch (error) {
+        if (failed) throw error;
+        return undefined;
+      }
+    };
     while (options.grading && status.state === 'completed' &&
       (status.gradingHandoffState === 'pending' || status.gradingHandoffState === 'ready') && Date.now() < deadline) {
-      await new Promise(resolve => setTimeout(resolve, Math.min(1000, deadline - Date.now())));
-      if (Date.now() >= deadline) break;
-      status = (await recoverRunRequest(requestTimeout => runApi.status(runId, false, requestTimeout), deadline)).data ?? status;
+      const next = await poll(requestTimeout => runApi.status(runId, false, requestTimeout));
+      if (!next) break;
+      status = next;
     }
     const readComparison = async (readDeadline: number) => {
       const response = await recoverRunRequest(requestTimeout => runApi.comparison(runId, {}, requestTimeout), readDeadline);
@@ -327,9 +345,9 @@ async function runEvalLocked(options: RunEvalOptions): Promise<EvalResult> {
     // A handoff wait can consume the polling budget; one bounded receipt read remains.
     let comparison = await readComparison(Math.max(deadline, Date.now() + 5000));
     while (comparison.state === 'pending' && Date.now() < deadline) {
-      await new Promise(resolve => setTimeout(resolve, Math.min(1000, deadline - Date.now())));
-      if (Date.now() >= deadline) break;
-      comparison = await readComparison(deadline);
+      const next = await poll(requestTimeout => runApi.comparison(runId, {}, requestTimeout));
+      if (!next) break;
+      comparison = next;
     }
     const coverage = z.object({ complete: z.boolean() }).parse(comparison.coverage);
     if (errors / (cases.length * trials) > maxErrorRate || !coverage.complete) return { runId, runState: status.state, comparison, gate: null, errors, exitCode: 4 };

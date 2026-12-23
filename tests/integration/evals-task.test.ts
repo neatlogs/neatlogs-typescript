@@ -42,10 +42,11 @@ let startedCases: Record<string, unknown>[] = [];
 let runState: string;
 let legacyApp: boolean;
 let deadlineAt: string, comparisonLatency: number, traceNotReady: boolean, firstTraceLatency: number;
+let comparisonReplies: number, statusLatency: number;
 const clients: Client[] = [];
 beforeEach(async () => {
   gateLatency = 0; disconnectGate = 0;
-  deadlineAt = '2030-01-01T00:00:00Z'; comparisonLatency = 0; traceNotReady = false; firstTraceLatency = 0;
+  deadlineAt = '2030-01-01T00:00:00Z'; comparisonLatency = 0; traceNotReady = false; firstTraceLatency = 0; comparisonReplies = Infinity; statusLatency = 0;
   caseInput = 'hello'; rejectEvidence = false; evidenceRejectionCode = 'GRADING_EVIDENCE_LIMIT'; failRejectedFailure = false; disconnectUpload = 0; disconnectAfterAcceptance = false; uploadKeys = []; startedCases = []; runState = 'running'; legacyApp = false;
   comparisonRows = []; exported = []; evidenceAtUpload = [];
   registrations = []; uploads = []; paths = []; catalogHeaders = []; manyCases = []; datasetPages = []; completionKeys = []; gateKeys = []; comparisonsUntilReady = 0; handoffReady = false; failUpload = false; failCompletionCount = 0; failGateCount = 0; verdict = 'pass'; directory = mkdtempSync(join(tmpdir(), 'neatlogs-eval-'));
@@ -64,6 +65,7 @@ beforeEach(async () => {
       }
       else if (path.includes('/comparison')) {
         if (comparisonLatency) await new Promise(resolve => setTimeout(resolve, comparisonLatency));
+        if (comparisonReplies-- <= 0) { request.socket.destroy(); return; }
         const complete = comparisonsUntilReady-- <= 0;
         const after = new URL(path, 'http://localhost').searchParams.get('after');
         const start = after ? comparisonRows.findIndex(row => row.key === after) + 1 : 0;
@@ -72,6 +74,7 @@ beforeEach(async () => {
         data = { state: complete ? 'ready' : 'pending', coverage: { complete }, ...(comparisonRows.length ? { pairs: page, nextCursor: start + page.length < comparisonRows.length ? page.at(-1)?.key : null, questionSummaries: [{ questionId: 'quality', total: comparisonRows.length }] } : {}) };
       }
       else if (new URL(path, 'http://localhost').pathname.endsWith(`/runs/${runId}`)) {
+        if (statusLatency) await new Promise(resolve => setTimeout(resolve, statusLatency));
         const negotiate = new URL(path, 'http://localhost').searchParams.has('includeCaseOutputProtocol');
         if (legacyApp && negotiate) { status = 400; code = 'VALIDATION_ERROR'; }
         else data = { runId, state: runState, deadlineAt, itemCount: 1, completedCount: uploads.length,
@@ -445,6 +448,41 @@ describe('task evaluation over the public HTTP contract', () => {
     expect(result.exitCode).toBe(4);
     expect(result.comparison).toMatchObject({ state: 'pending', coverage: { complete: false } });
     expect(paths.filter(path => path.includes('/comparison'))).toHaveLength(1);
+  });
+  it.each([false, true])('returns incomplete when the wait for the deadline wakes early, handoff=%s', async waitingHandoff => {
+    handoffReady = waitingHandoff;
+    comparisonsUntilReady = 100;
+    statusLatency = 30;
+    // Node can fire a timer about 1 ms early. Here every timer fires 10 ms early, so scheduling delays cannot hide it.
+    const setTimer = globalThis.setTimeout;
+    const early = vi.spyOn(globalThis, 'setTimeout').mockImplementation(((callback: () => void, ms?: number) =>
+      setTimer(callback, Math.max(0, (ms ?? 0) - 10))) as typeof setTimeout);
+    try {
+      const result = await runEval({ grading, dataset: datasetId!, label: 'early timer', waitTimeoutMillis: 150,
+        api: { projectId: projectId!, token: 'task-token', baseUrl }, task: () => 'answer',
+      });
+      expect(result.exitCode).toBe(4);
+      expect(result.comparison).toMatchObject({ state: 'pending', coverage: { complete: false } });
+      expect(paths.filter(path => path.includes('/comparison'))).toHaveLength(1);
+    } finally { early.mockRestore(); }
+  });
+  it('keeps the pending result when the last poll is still waiting for an answer at the deadline', async () => {
+    comparisonsUntilReady = 100;
+    comparisonLatency = 300;
+    const result = await runEval({ grading, dataset: datasetId!, label: 'slow poll', waitTimeoutMillis: 1400,
+      api: { projectId: projectId!, token: 'task-token', baseUrl }, task: () => 'answer',
+    });
+    expect(result.exitCode).toBe(4);
+    expect(result.comparison).toMatchObject({ state: 'pending', coverage: { complete: false } });
+    expect(paths.filter(path => path.includes('/comparison')).length).toBeGreaterThan(1);
+  });
+  it('still fails when the API stops answering while grading is pending', async () => {
+    comparisonsUntilReady = 100;
+    comparisonReplies = 1;
+    await expect(runEval({ grading, dataset: datasetId!, label: 'lost API', waitTimeoutMillis: 1500,
+      api: { projectId: projectId!, token: 'task-token', baseUrl }, task: () => 'answer',
+    })).rejects.toThrow('could not be confirmed before its deadline');
+    expect(paths.filter(path => path.includes('/comparison')).length).toBeGreaterThan(1);
   });
   it.each([
     { gateVerdict: 'pass', exitCode: 0, droppedReplies: 1 },
