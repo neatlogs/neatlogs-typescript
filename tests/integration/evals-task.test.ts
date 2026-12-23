@@ -42,11 +42,11 @@ let startedCases: Record<string, unknown>[] = [];
 let runState: string;
 let legacyApp: boolean;
 let deadlineAt: string, comparisonLatency: number, traceNotReady: boolean, firstTraceLatency: number;
-let comparisonReplies: number, statusLatency: number;
+let comparisonOutcome: (request: number) => 'reply' | 'drop' | 'fail' | 'stall', comparisonRequests: number, statusLatency: number;
 const clients: Client[] = [];
 beforeEach(async () => {
   gateLatency = 0; disconnectGate = 0;
-  deadlineAt = '2030-01-01T00:00:00Z'; comparisonLatency = 0; traceNotReady = false; firstTraceLatency = 0; comparisonReplies = Infinity; statusLatency = 0;
+  deadlineAt = '2030-01-01T00:00:00Z'; comparisonLatency = 0; traceNotReady = false; firstTraceLatency = 0; comparisonOutcome = () => 'reply'; comparisonRequests = 0; statusLatency = 0;
   caseInput = 'hello'; rejectEvidence = false; evidenceRejectionCode = 'GRADING_EVIDENCE_LIMIT'; failRejectedFailure = false; disconnectUpload = 0; disconnectAfterAcceptance = false; uploadKeys = []; startedCases = []; runState = 'running'; legacyApp = false;
   comparisonRows = []; exported = []; evidenceAtUpload = [];
   registrations = []; uploads = []; paths = []; catalogHeaders = []; manyCases = []; datasetPages = []; completionKeys = []; gateKeys = []; comparisonsUntilReady = 0; handoffReady = false; failUpload = false; failCompletionCount = 0; failGateCount = 0; verdict = 'pass'; directory = mkdtempSync(join(tmpdir(), 'neatlogs-eval-'));
@@ -65,7 +65,10 @@ beforeEach(async () => {
       }
       else if (path.includes('/comparison')) {
         if (comparisonLatency) await new Promise(resolve => setTimeout(resolve, comparisonLatency));
-        if (comparisonReplies-- <= 0) { request.socket.destroy(); return; }
+        const outcome = comparisonOutcome(comparisonRequests++);
+        if (outcome === 'drop') { request.socket.destroy(); return; }
+        if (outcome === 'stall') { await new Promise(resolve => response.once('close', resolve)); return; }
+        if (outcome === 'fail') { response.writeHead(503, { 'Content-Type': 'application/json' }); response.end(JSON.stringify({ success: false })); return; }
         const complete = comparisonsUntilReady-- <= 0;
         const after = new URL(path, 'http://localhost').searchParams.get('after');
         const start = after ? comparisonRows.findIndex(row => row.key === after) + 1 : 0;
@@ -478,11 +481,36 @@ describe('task evaluation over the public HTTP contract', () => {
   });
   it('still fails when the API stops answering while grading is pending', async () => {
     comparisonsUntilReady = 100;
-    comparisonReplies = 1;
+    comparisonOutcome = request => request === 0 ? 'reply' : 'drop';
     await expect(runEval({ grading, dataset: datasetId!, label: 'lost API', waitTimeoutMillis: 1500,
       api: { projectId: projectId!, token: 'task-token', baseUrl }, task: () => 'answer',
     })).rejects.toThrow('could not be confirmed before its deadline');
     expect(paths.filter(path => path.includes('/comparison')).length).toBeGreaterThan(1);
+  });
+  it('still fails when a poll gets an error response and its retry runs into the deadline', async () => {
+    comparisonsUntilReady = 100;
+    comparisonOutcome = request => request === 0 ? 'reply' : request % 2 ? 'fail' : 'stall';
+    await expect(runEval({ grading, dataset: datasetId!, label: '503 then timeout', waitTimeoutMillis: 1500,
+      api: { projectId: projectId!, token: 'task-token', baseUrl }, task: () => 'answer',
+    })).rejects.toThrow('could not be confirmed before its deadline');
+    expect(comparisonRequests).toBeGreaterThan(2);
+  });
+  it('still fails when a poll uses its whole request time limit before the deadline', async () => {
+    comparisonsUntilReady = 100;
+    comparisonOutcome = request => request === 0 ? 'reply' : 'stall';
+    // A request may take 30 s at most. Here that limit passes in 300 ms, and the clock then jumps past
+    // the deadline, as if every later attempt had gone unanswered too.
+    const setTimer = globalThis.setTimeout, now = Date.now.bind(Date);
+    let skipped = 0;
+    const timers = vi.spyOn(globalThis, 'setTimeout').mockImplementation(((callback: () => void, ms?: number) =>
+      ms === 30_000 ? setTimer(() => { skipped = 120_000; callback(); }, 300) : setTimer(callback, ms)) as typeof setTimeout);
+    const clock = vi.spyOn(Date, 'now').mockImplementation(() => now() + skipped);
+    try {
+      await expect(runEval({ grading, dataset: datasetId!, label: 'request limit', waitTimeoutMillis: 60_000,
+        api: { projectId: projectId!, token: 'task-token', baseUrl }, task: () => 'answer',
+      })).rejects.toThrow('could not be confirmed before its deadline');
+      expect(comparisonRequests).toBe(2);
+    } finally { timers.mockRestore(); clock.mockRestore(); }
   });
   it.each([
     { gateVerdict: 'pass', exitCode: 0, droppedReplies: 1 },

@@ -8,7 +8,7 @@ import { LocalRunApi, LocalRunApiError } from './replay/run-api.js';
 import { trace } from './core/context.js';
 import { TraceFlags } from '@opentelemetry/api';
 import { setTimeout as delay } from 'node:timers/promises';
-import { recoverRunRequest, uncertainRunMessage, isRunTerminal, type RunStatus } from './evals-recovery.js';
+import { MAX_RUN_REQUEST_MILLIS, recoverRunRequest, uncertainRunMessage, isRunTerminal, type RunStatus } from './evals-recovery.js';
 import { getNeatlogsProvider, runWithFreshNeatlogsContext } from './core/provider.js';
 import { assertCaptureProvider } from './dataset/capture-scope.js';
 
@@ -315,7 +315,8 @@ async function runEvalLocked(options: RunEvalOptions): Promise<EvalResult> {
     const deadline = Date.now() + timeout;
     // Polling ends at the deadline with the last result read. The wait that reaches the deadline is
     // the last one, even when its timer fires early, and a read the deadline cuts short is dropped.
-    // A read that fails any other way still raises.
+    // A read that fails any other way, on any attempt, still raises: an error response, a lost
+    // connection, or a request that used its whole own time limit while the deadline was further away.
     const poll = async <T>(read: (requestTimeout: number) => Promise<T>): Promise<T | undefined> => {
       const remaining = deadline - Date.now();
       await new Promise(resolve => setTimeout(resolve, Math.min(1000, remaining)));
@@ -323,7 +324,7 @@ async function runEvalLocked(options: RunEvalOptions): Promise<EvalResult> {
       let failed = false;
       try {
         return (await recoverRunRequest(requestTimeout => read(requestTimeout).catch((error: unknown) => {
-          failed ||= !(error instanceof LocalRunApiError && error.timedOut);
+          failed ||= !(error instanceof LocalRunApiError && error.timedOut && requestTimeout < MAX_RUN_REQUEST_MILLIS);
           throw error;
         }), deadline)).data;
       } catch (error) {
