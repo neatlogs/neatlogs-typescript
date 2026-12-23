@@ -23,10 +23,13 @@
  *   `neatlogs.end_user.metadata`  — JSON object of arbitrary end-user fields
  */
 
-import { type Span } from '@opentelemetry/api';
+import { type Context, type Span } from '@opentelemetry/api';
 import { getLogger } from './logger.js';
 import { currentEndUserId, currentEndUserMetadata } from './identity.js';
-import { getActiveNeatlogsSpan } from './provider.js';
+import {
+  getNeatlogsActiveContext,
+  hasValidNeatlogsParent,
+} from './provider.js';
 
 const logger = getLogger();
 
@@ -47,14 +50,14 @@ export function normalizeEndUserMetadata(
 }
 
 /**
- * True when no recording span is currently active — i.e. a span created now
- * would be the trace root.
+ * True when no valid parent span context is currently active in the private
+ * Neatlogs context — i.e. a span created now would be a parentless trace root.
  */
-export function isRootSpan(): boolean {
+export function isRootSpan(ctx: Context = getNeatlogsActiveContext()): boolean {
   // Resolve from the private span store in isolated mode (a foreign provider's
-  // active span must not count as our parent), else the active OTel span.
-  const current = getActiveNeatlogsSpan();
-  return !(current && current.isRecording());
+  // active span must not count as our parent), honoring valid remote W3C and
+  // non-recording/ended parent contexts so child spans are never treated as roots.
+  return !hasValidNeatlogsParent(ctx);
 }
 
 /**

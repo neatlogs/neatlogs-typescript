@@ -321,7 +321,12 @@ export async function trace<T>(
 
   // Per-call sessionId wins, else the request-scoped identify() context.
   // Session identity is NOT process-global — init() never sets it.
-  const sessionId = sessionIdOption ?? currentSessionId();
+  const trimmedSessionIdOption =
+    typeof sessionIdOption === 'string' ? sessionIdOption.trim() || undefined : undefined;
+  const rawStoreSessionId = currentSessionId();
+  const trimmedStoreSessionId =
+    typeof rawStoreSessionId === 'string' ? rawStoreSessionId.trim() || undefined : undefined;
+  const sessionId = trimmedSessionIdOption ?? trimmedStoreSessionId;
 
   // Determine whether we are inside an existing trace. Delayed work can retain
   // an already-ended intermediate span in AsyncLocalStorage. Prefer a live root
@@ -455,7 +460,7 @@ export async function trace<T>(
 
     // Session/end-user belong to the trace root only; skipped on a non-root span.
     const spanIsRoot = isRootTrace && !autoRoot.root;
-    applySessionAttributes(span, sessionId, spanIsRoot, {
+    applySessionAttributes(span, sessionIdOption, spanIsRoot, {
       sessionName,
       parentSessionId,
       sessionFeatureName,
@@ -473,8 +478,7 @@ export async function trace<T>(
       span.setAttribute('input.value', safeJsonDumps(capturedInput));
     }
 
-    if (mask) {
-      const maskId = registerMask(mask);
+    if (maskId) {
       span.setAttribute('neatlogs.mask_id', maskId);
     }
 
@@ -528,17 +532,21 @@ export async function trace<T>(
   // callback runs). Without this, a trace({ kind: 'LLM', promptTemplate }) span
   // isn't recognized as LLM in time and its prompt-template attributes are dropped.
   const startAttributes = kind ? { 'openinference.span.kind': kind } : undefined;
+  const maskId = mask ? registerMask(mask) : undefined;
   const autoRoot = isRootTrace
     ? maybeOpenAutoRoot(tracer, String(kind ?? 'CHAIN'), parentContext)
     : { root: undefined, ctx: parentContext };
   if (autoRoot.root) {
-    applySessionAttributes(autoRoot.root, sessionId, true, {
+    applySessionAttributes(autoRoot.root, sessionIdOption, true, {
       sessionName,
       parentSessionId,
       sessionFeatureName,
       sessionEntryPoint,
     });
     applyEndUserAttributes(autoRoot.root, endUserId, endUserMetadata, true);
+    if (maskId) {
+      autoRoot.root.setAttribute('neatlogs.mask_id', maskId);
+    }
   }
   const span = bindSpanToAutoRoot(
     tracer.startSpan(

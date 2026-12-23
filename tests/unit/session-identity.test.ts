@@ -37,6 +37,13 @@ import {
 import { getProviderTracer } from '../../src/core/auto-root.js';
 import { wrapOpenAI } from '../../src/openai.js';
 import { _setNeatlogsProvider } from '../../src/core/provider.js';
+import { _clearMaskRegistry } from '../../src/core/mask.js';
+import { FilteringExporter } from '../../src/core/filtering-exporter.js';
+import {
+  CompletionMarkerSpanProcessor,
+  NeatlogsSpanProcessor,
+} from '../../src/core/span-processor.js';
+import type { MaskFunction } from '../../src/types.js';
 
 let provider: NodeTracerProvider;
 let exporter: InMemorySpanExporter;
@@ -1059,5 +1066,378 @@ describe('span-processor identity fallback (framework roots)', () => {
     expect(spSame?.attributes[SESSION_NAME_KEY]).toBe('Parent Title');
     expect(spSameMarker?.attributes[SESSION_ID_KEY]).toBe('sess_parent');
     expect(spSameMarker?.attributes[SESSION_NAME_KEY]).toBe('Parent Title');
+  });
+
+  it('clears stale onStart parent_id on self-parent or empty override and preserves sessionName for trimmed/empty sessionId', async () => {
+    _setNeatlogsProvider(fwProvider);
+    try {
+      await identify(
+        {
+          sessionId: 'sess_child',
+          sessionName: 'Child Title',
+          parentSessionId: 'sess_parent',
+          sessionFeatureName: 'outer_feature',
+          sessionEntryPoint: 'outer_entry',
+        },
+        async () => {
+          // Overriding sessionId to match outer parentSessionId must clear stale onStart parent_id.
+          await trace({ name: 'self_parent_trace', sessionId: 'sess_parent' }, async () => 'ok');
+          // Explicit empty / whitespace parentSessionId must clear stale onStart parent_id.
+          await trace({ name: 'empty_parent_trace', parentSessionId: '' }, async () => 'ok');
+          await trace({ name: 'ws_parent_trace', parentSessionId: '   ' }, async () => 'ok');
+          // Whitespace-padded matching sessionId must NOT spuriously delete sessionName.
+          await trace({ name: 'trimmed_same_trace', sessionId: '  sess_child  ' }, async () => 'ok');
+          // Empty / whitespace sessionId falls back consistently to outer identify() session.
+          await trace({ name: 'empty_session_trace', sessionId: '' }, async () => 'ok');
+          await trace({ name: 'ws_session_trace', sessionId: '   ' }, async () => 'ok');
+
+          // Auto-rooted span({ kind: 'TOOL' }) must obey the same cleanup rules on its auto-root.
+          const toolSelfParent = span(
+            { kind: 'TOOL', name: 'tool_self_parent', sessionId: '  sess_parent  ' },
+            () => 'ok',
+          );
+          const toolTrimmedSame = span(
+            { kind: 'TOOL', name: 'tool_trimmed_same', sessionId: ' sess_child ' },
+            () => 'ok',
+          );
+          toolSelfParent();
+          toolTrimmedSame();
+        },
+      );
+      await fwProvider.forceFlush();
+    } finally {
+      _setNeatlogsProvider(provider);
+    }
+
+    const spans = fwExporter.getFinishedSpans();
+    const markerFor = (rootSpan: (typeof spans)[number] | undefined) =>
+      spans.find(
+        (s) =>
+          s.name === 'neatlogs.trace.complete' &&
+          s.spanContext().traceId === rootSpan?.spanContext().traceId,
+      );
+
+    const selfParent = spans.find((s) => s.name === 'self_parent_trace');
+    expect(selfParent?.attributes[SESSION_ID_KEY]).toBe('sess_parent');
+    expect(selfParent?.attributes[PARENT_SESSION_ID_KEY]).toBeUndefined();
+    expect(selfParent?.attributes[SESSION_NAME_KEY]).toBeUndefined();
+    expect(markerFor(selfParent)?.attributes[SESSION_ID_KEY]).toBe('sess_parent');
+    expect(markerFor(selfParent)?.attributes[PARENT_SESSION_ID_KEY]).toBeUndefined();
+    expect(markerFor(selfParent)?.attributes[SESSION_NAME_KEY]).toBeUndefined();
+
+    for (const name of ['empty_parent_trace', 'ws_parent_trace']) {
+      const s = spans.find((item) => item.name === name);
+      expect(s?.attributes[SESSION_ID_KEY]).toBe('sess_child');
+      expect(s?.attributes[PARENT_SESSION_ID_KEY]).toBeUndefined();
+      expect(s?.attributes[SESSION_NAME_KEY]).toBe('Child Title');
+      expect(markerFor(s)?.attributes[PARENT_SESSION_ID_KEY]).toBeUndefined();
+    }
+
+    for (const name of ['trimmed_same_trace', 'empty_session_trace', 'ws_session_trace']) {
+      const s = spans.find((item) => item.name === name);
+      expect(s?.attributes[SESSION_ID_KEY]).toBe('sess_child');
+      expect(s?.attributes[SESSION_NAME_KEY]).toBe('Child Title');
+      expect(s?.attributes[PARENT_SESSION_ID_KEY]).toBe('sess_parent');
+      expect(markerFor(s)?.attributes[SESSION_ID_KEY]).toBe('sess_child');
+      expect(markerFor(s)?.attributes[SESSION_NAME_KEY]).toBe('Child Title');
+      expect(markerFor(s)?.attributes[PARENT_SESSION_ID_KEY]).toBe('sess_parent');
+    }
+
+    const toolSelfChild = spans.find((s) => s.name === 'tool_self_parent');
+    const toolSelfRoot = spans.find((s) => s.spanContext().spanId === toolSelfChild?.parentSpanId);
+    expect(toolSelfRoot?.attributes['neatlogs.auto_root']).toBe(true);
+    expect(toolSelfRoot?.attributes[SESSION_ID_KEY]).toBe('sess_parent');
+    expect(toolSelfRoot?.attributes[PARENT_SESSION_ID_KEY]).toBeUndefined();
+    expect(toolSelfRoot?.attributes[SESSION_NAME_KEY]).toBeUndefined();
+
+    const toolTrimmedChild = spans.find((s) => s.name === 'tool_trimmed_same');
+    const toolTrimmedRoot = spans.find(
+      (s) => s.spanContext().spanId === toolTrimmedChild?.parentSpanId,
+    );
+    expect(toolTrimmedRoot?.attributes['neatlogs.auto_root']).toBe(true);
+    expect(toolTrimmedRoot?.attributes[SESSION_ID_KEY]).toBe('sess_child');
+    expect(toolTrimmedRoot?.attributes[SESSION_NAME_KEY]).toBe('Child Title');
+    expect(toolTrimmedRoot?.attributes[PARENT_SESSION_ID_KEY]).toBe('sess_parent');
+  });
+});
+
+describe('full masking + completion-marker pipeline (NeatlogsSpanProcessor + CompletionMarkerSpanProcessor + FilteringExporter)', () => {
+  async function withMaskedPipeline(
+    opts: { mask?: MaskFunction; useCompletionProcessor?: boolean },
+    run: (ctx: {
+      flushAll: () => Promise<void>;
+      getSpans: () => ReturnType<InMemorySpanExporter['getFinishedSpans']>;
+    }) => Promise<void>,
+  ): Promise<void> {
+    const sink = new InMemorySpanExporter();
+    const pipelineProvider = new NodeTracerProvider();
+    const useCompletionProcessor = opts.useCompletionProcessor ?? true;
+    const lifecycle = new NeatlogsSpanProcessor({
+      mask: opts.mask,
+      emitCompletionMarkers: !useCompletionProcessor,
+      ownAllSpans: true,
+    });
+    const completion = useCompletionProcessor
+      ? new CompletionMarkerSpanProcessor(
+          lifecycle,
+          pipelineProvider.getTracer('neatlogs.internal'),
+        )
+      : null;
+
+    pipelineProvider.addSpanProcessor(lifecycle);
+    pipelineProvider.addSpanProcessor(new SimpleSpanProcessor(new FilteringExporter(sink)));
+    if (completion) {
+      pipelineProvider.addSpanProcessor(completion);
+    }
+
+    const flushAll = async () => {
+      await lifecycle.forceFlush();
+      await completion?.forceFlush();
+      await lifecycle.forceFlush();
+      await pipelineProvider.forceFlush();
+    };
+
+    _setNeatlogsProvider(pipelineProvider);
+    try {
+      await run({ flushAll, getSpans: () => sink.getFinishedSpans() });
+    } finally {
+      _setNeatlogsProvider(provider);
+      await pipelineProvider.shutdown();
+      _clearMaskRegistry();
+    }
+  }
+
+  it('preserves per-call mask rewrite, deletion, and non-string redaction of sessionName on trace() root and completion marker', async () => {
+    await withMaskedPipeline({}, async ({ flushAll, getSpans }) => {
+      // 1. Per-call mask rewrites sessionName.
+      await trace(
+        {
+          name: 'rewrite_trace',
+          sessionId: 'sess_rewrite',
+          sessionName: 'Alice Private Billing',
+          mask: async (spanData) => ({
+            ...spanData,
+            attributes: {
+              ...spanData.attributes,
+              [SESSION_NAME_KEY]: '[MASKED_TITLE]',
+            },
+          }),
+        },
+        async () => 'ok',
+      );
+
+      // 2. Per-call mask deletes sessionName and parent_id.
+      await trace(
+        {
+          name: 'delete_trace',
+          sessionId: 'sess_delete',
+          sessionName: 'Bob Private Health',
+          parentSessionId: 'parent_secret',
+          mask: (spanData) => {
+            const attrs = { ...spanData.attributes };
+            delete attrs[SESSION_NAME_KEY];
+            delete attrs[PARENT_SESSION_ID_KEY];
+            return { ...spanData, attributes: attrs };
+          },
+        },
+        async () => 'ok',
+      );
+
+      // 3. Per-call mask redacts sessionName to non-string values (null / number).
+      await trace(
+        {
+          name: 'nonstring_trace',
+          sessionId: 'sess_nonstring',
+          sessionName: 'Carol Private Tax',
+          sessionFeatureName: 'secret_feature',
+          mask: (spanData) => ({
+            ...spanData,
+            attributes: {
+              ...spanData.attributes,
+              [SESSION_NAME_KEY]: null,
+              [SESSION_FEATURE_NAME_KEY]: 404,
+            },
+          }),
+        },
+        async () => 'ok',
+      );
+
+      await flushAll();
+
+      const spans = getSpans();
+      const serialized = JSON.stringify(spans.map((s) => s.attributes));
+      expect(serialized).not.toContain('Alice Private Billing');
+      expect(serialized).not.toContain('Bob Private Health');
+      expect(serialized).not.toContain('parent_secret');
+      expect(serialized).not.toContain('Carol Private Tax');
+
+      const markerFor = (name: string) => {
+        const root = spans.find((s) => s.name === name);
+        expect(root).toBeDefined();
+        const marker = spans.find(
+          (s) =>
+            s.name === 'neatlogs.trace.complete' &&
+            s.spanContext().traceId === root?.spanContext().traceId,
+        );
+        expect(marker).toBeDefined();
+        return { root: root!, marker: marker! };
+      };
+
+      const rewrite = markerFor('rewrite_trace');
+      expect(rewrite.root.attributes[SESSION_NAME_KEY]).toBe('[MASKED_TITLE]');
+      expect(rewrite.marker.attributes[SESSION_NAME_KEY]).toBe('[MASKED_TITLE]');
+      expect(rewrite.marker.attributes[SESSION_ID_KEY]).toBe('sess_rewrite');
+
+      const deleted = markerFor('delete_trace');
+      expect(deleted.root.attributes[SESSION_NAME_KEY]).toBeUndefined();
+      expect(deleted.marker.attributes[SESSION_NAME_KEY]).toBeUndefined();
+      expect(deleted.root.attributes[PARENT_SESSION_ID_KEY]).toBeUndefined();
+      expect(deleted.marker.attributes[PARENT_SESSION_ID_KEY]).toBeUndefined();
+
+      const nonString = markerFor('nonstring_trace');
+      expect(nonString.marker.attributes[SESSION_NAME_KEY]).toBeUndefined();
+      expect(nonString.marker.attributes[SESSION_FEATURE_NAME_KEY]).toBeUndefined();
+    });
+  });
+
+  it('preserves global mask redaction on completion markers even when mask matches root-only attributes', async () => {
+    const conditionalGlobalMask: MaskFunction = (spanData) => {
+      if (spanData.attributes?.['sensitive.flag'] === true) {
+        const attrs = { ...spanData.attributes };
+        attrs[SESSION_NAME_KEY] = '[GLOBAL_MASKED]';
+        delete attrs[PARENT_SESSION_ID_KEY];
+        return { ...spanData, attributes: attrs };
+      }
+      return spanData;
+    };
+
+    for (const useCompletionProcessor of [true, false]) {
+      await withMaskedPipeline(
+        { mask: conditionalGlobalMask, useCompletionProcessor },
+        async ({ flushAll, getSpans }) => {
+          await trace(
+            {
+              name: 'conditional_global_root',
+              sessionId: 'sess_global',
+              sessionName: 'Sensitive Root Title',
+              parentSessionId: 'secret_parent',
+              attributes: { 'sensitive.flag': true },
+            },
+            async () => 'ok',
+          );
+
+          await flushAll();
+
+          const spans = getSpans();
+          const root = spans.find((s) => s.name === 'conditional_global_root');
+          const marker = spans.find(
+            (s) =>
+              s.name === 'neatlogs.trace.complete' &&
+              s.spanContext().traceId === root?.spanContext().traceId,
+          );
+          expect(root?.attributes[SESSION_NAME_KEY]).toBe('[GLOBAL_MASKED]');
+          expect(marker?.attributes[SESSION_NAME_KEY]).toBe('[GLOBAL_MASKED]');
+          expect(root?.attributes[PARENT_SESSION_ID_KEY]).toBeUndefined();
+          expect(marker?.attributes[PARENT_SESSION_ID_KEY]).toBeUndefined();
+        },
+      );
+    }
+  });
+
+  it('applies per-call mask to auto-root and completion marker for standalone non-root trace() and span()', async () => {
+    await withMaskedPipeline({}, async ({ flushAll, getSpans }) => {
+      // 1. Standalone non-root trace({ kind: 'TOOL', sessionName, mask }) rewrites sessionName on auto-root and masks tool input.
+      await trace(
+        {
+          name: 'masked_trace_tool',
+          kind: 'TOOL',
+          input: { secret: 'tool-input-secret' },
+          sessionId: 's_auto_trace',
+          sessionName: 'Secret Trace Tool Session',
+          mask: async (spanData) => {
+            const attrs = { ...spanData.attributes };
+            if (typeof attrs[SESSION_NAME_KEY] === 'string') {
+              attrs[SESSION_NAME_KEY] = '[MASKED_TRACE_AUTO_ROOT]';
+            }
+            if (typeof attrs['neatlogs.tool.input'] === 'string') {
+              attrs['neatlogs.tool.input'] = '[MASKED_TOOL_INPUT]';
+            }
+            if (typeof attrs['input.value'] === 'string') {
+              attrs['input.value'] = '[MASKED_TOOL_INPUT]';
+            }
+            return { ...spanData, attributes: attrs };
+          },
+        },
+        async () => 'done',
+      );
+
+      // 2. Standalone non-root span({ kind: 'TOOL', sessionName, mask }) deletes sessionName.
+      const maskedSpanTool = span(
+        {
+          kind: 'TOOL',
+          name: 'masked_span_tool',
+          sessionId: 's_auto_span',
+          sessionName: 'Secret Decorator Tool Session',
+          mask: async (spanData) => {
+            const attrs = { ...spanData.attributes };
+            delete attrs[SESSION_NAME_KEY];
+            return { ...spanData, attributes: attrs };
+          },
+        },
+        async () => {
+          await Promise.resolve();
+          return 'ok';
+        },
+      );
+      await maskedSpanTool();
+
+      // 3. Standalone non-root span({ kind: 'TOOL', sessionName, mask }) returning null drops everything.
+      const droppedSpanTool = span(
+        {
+          kind: 'TOOL',
+          name: 'dropped_span_tool',
+          sessionId: 's_auto_drop',
+          sessionName: 'Must Drop Entirely',
+          mask: () => null,
+        },
+        () => 'ok',
+      );
+      droppedSpanTool();
+
+      await flushAll();
+
+      const spans = getSpans();
+      const serialized = JSON.stringify(spans.map((s) => s.attributes));
+      expect(serialized).not.toContain('Secret Trace Tool Session');
+      expect(serialized).not.toContain('tool-input-secret');
+      expect(serialized).not.toContain('Secret Decorator Tool Session');
+      expect(serialized).not.toContain('Must Drop Entirely');
+
+      const traceTool = spans.find((s) => s.name === 'masked_trace_tool');
+      const traceAutoRoot = spans.find((s) => s.spanContext().spanId === traceTool?.parentSpanId);
+      const traceMarker = spans.find(
+        (s) =>
+          s.name === 'neatlogs.trace.complete' &&
+          s.spanContext().traceId === traceAutoRoot?.spanContext().traceId,
+      );
+      expect(traceAutoRoot?.attributes['neatlogs.auto_root']).toBe(true);
+      expect(traceAutoRoot?.attributes[SESSION_NAME_KEY]).toBe('[MASKED_TRACE_AUTO_ROOT]');
+      expect(traceMarker?.attributes[SESSION_NAME_KEY]).toBe('[MASKED_TRACE_AUTO_ROOT]');
+      expect(traceTool?.attributes[SESSION_NAME_KEY]).toBeUndefined();
+
+      const decTool = spans.find((s) => s.name === 'masked_span_tool');
+      const decAutoRoot = spans.find((s) => s.spanContext().spanId === decTool?.parentSpanId);
+      const decMarker = spans.find(
+        (s) =>
+          s.name === 'neatlogs.trace.complete' &&
+          s.spanContext().traceId === decAutoRoot?.spanContext().traceId,
+      );
+      expect(decAutoRoot?.attributes['neatlogs.auto_root']).toBe(true);
+      expect(decAutoRoot?.attributes[SESSION_NAME_KEY]).toBeUndefined();
+      expect(decMarker?.attributes[SESSION_NAME_KEY]).toBeUndefined();
+
+      expect(spans.some((s) => s.name === 'dropped_span_tool')).toBe(false);
+      expect(spans.some((s) => s.attributes[SESSION_ID_KEY] === 's_auto_drop')).toBe(false);
+    });
   });
 });

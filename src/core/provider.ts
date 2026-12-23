@@ -189,6 +189,32 @@ export function getActiveNeatlogsSpan(): Span | undefined {
 }
 
 /**
+ * True when `ctx` carries a valid parent SpanContext (recording local span,
+ * already-ended local span, `wrapSpanContext(...)`, or extracted remote W3C
+ * `NonRecordingSpan`). Matches OpenTelemetry `Tracer.startSpan()` parenting.
+ */
+export function hasValidNeatlogsParent(
+  ctx: Context = getNeatlogsActiveContext(),
+): boolean {
+  const spanContext =
+    typeof otelTrace.getSpanContext === 'function'
+      ? otelTrace.getSpanContext(ctx)
+      : otelTrace.getSpan(ctx)?.spanContext?.();
+  if (!spanContext) return false;
+  if (typeof otelTrace.isSpanContextValid === 'function') {
+    return otelTrace.isSpanContextValid(spanContext);
+  }
+  return (
+    typeof spanContext.traceId === 'string' &&
+    spanContext.traceId.length > 0 &&
+    spanContext.traceId !== '00000000000000000000000000000000' &&
+    typeof spanContext.spanId === 'string' &&
+    spanContext.spanId.length > 0 &&
+    spanContext.spanId !== '0000000000000000'
+  );
+}
+
+/**
  * Return the trace-ROOT Neatlogs span, or undefined when no trace is active.
  *
  * Unlike {@link getActiveNeatlogsSpan} (innermost), this is the outermost span

@@ -111,7 +111,11 @@ function serializeInner(obj: any, ancestors: WeakSet<object>, markLossy?: () => 
 }
 
 /** Set common span attributes from options. */
-export function setCommonSpanAttrs(span: OtelSpan, opts: SpanOptions): void {
+export function setCommonSpanAttrs(
+  span: OtelSpan,
+  opts: SpanOptions,
+  preRegisteredMaskId?: string,
+): void {
   if (opts.kind) {
     span.setAttribute("openinference.span.kind", opts.kind);
   }
@@ -122,7 +126,7 @@ export function setCommonSpanAttrs(span: OtelSpan, opts: SpanOptions): void {
     span.setAttribute("neatlogs.description", opts.description);
   }
   if (opts.mask) {
-    const maskId = registerMask(opts.mask);
+    const maskId = preRegisteredMaskId ?? registerMask(opts.mask);
     span.setAttribute("neatlogs.mask_id", maskId);
   }
 }
@@ -201,17 +205,18 @@ export function decorateSpan<TArgs extends any[], TReturn>(
     // before init() would otherwise capture the no-op global provider forever
     // and emit zero spans once the private provider is configured.
     const tracer = getNeatlogsTracer(TRACER_NAME);
-    // End-user belongs to the trace root only. Capture root status BEFORE the
-    // span is created (once it's active, it would be the "current" span).
-    const isRoot = isRootSpan();
+    const activeContext = getNeatlogsParentContext();
+    // End-user/session belong to the trace root only. Capture root status BEFORE
+    // the span is created (once it's active, it would be the "current" span).
+    const isRoot = isRootSpan(activeContext);
     // Parent from our private span store; a root decorated function anchors a
-    // fresh trace under ROOT_CONTEXT.
-    const parentContext = isRoot ? ROOT_CONTEXT : getNeatlogsParentContext();
-    const autoRoot = maybeOpenAutoRoot(
-      tracer,
-      String(opts.kind ?? ""),
-      parentContext,
-    );
+    // fresh trace under ROOT_CONTEXT, while any valid active, remote W3C, or
+    // ended parent context is preserved.
+    const parentContext = isRoot ? ROOT_CONTEXT : activeContext;
+    const autoRoot = isRoot
+      ? maybeOpenAutoRoot(tracer, String(opts.kind ?? ""), parentContext)
+      : { root: undefined, ctx: parentContext };
+    const maskId = opts.mask ? registerMask(opts.mask) : undefined;
     if (autoRoot.root) {
       applySessionAttributes(autoRoot.root, opts.sessionId, true, {
         sessionName: opts.sessionName,
@@ -225,6 +230,9 @@ export function decorateSpan<TArgs extends any[], TReturn>(
         opts.endUserMetadata,
         true,
       );
+      if (maskId) {
+        autoRoot.root.setAttribute("neatlogs.mask_id", maskId);
+      }
     }
     const span = bindSpanToAutoRoot(
       tracer.startSpan(spanName, {}, autoRoot.ctx),
@@ -634,7 +642,7 @@ export function decorateSpan<TArgs extends any[], TReturn>(
 
       try {
         // Set common attributes
-        setCommonSpanAttrs(span, opts);
+        setCommonSpanAttrs(span, opts, maskId);
         if (opts.kind === 'TOOL' || opts.kind === 'MCP_TOOL') span.setAttribute('tool.name', opts.toolName ?? spanName);
 
         // Session/end-user identity (root span only; skipped on a non-root child).

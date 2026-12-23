@@ -220,6 +220,15 @@ export interface NeatlogsSpanProcessorOptions {
 // trace() records its own call site right after it starts the span.
 const SELF_LOCATED_SCOPES = new Set(['neatlogs.trace']);
 const CODE_LOCATION_KEYS = ['neatlogs.code.file.path', 'code.file.path', 'code.filepath'];
+const COMPLETION_MARKER_IDENTITY_KEYS = [
+  'neatlogs.session.id',
+  'neatlogs.session.name',
+  'neatlogs.session.parent_id',
+  'neatlogs.session.feature.name',
+  'neatlogs.session.entry_point',
+  'neatlogs.end_user.id',
+  'neatlogs.end_user.metadata',
+] as const;
 
 function applyCallSite(span: SdkSpan, scopeName: string): void {
   try {
@@ -259,6 +268,7 @@ export class NeatlogsSpanProcessor implements SpanProcessor {
   private _closingReason: string | null;
   private _closed: boolean;
   private _completionEligibleRoots: WeakSet<object>;
+  private _resolvedMaskedSpanData: WeakMap<object, Record<string, any>>;
   private _pendingMasks: Set<Promise<unknown>>;
 
   // File logging
@@ -303,6 +313,7 @@ export class NeatlogsSpanProcessor implements SpanProcessor {
     this._closingReason = null;
     this._closed = false;
     this._completionEligibleRoots = new WeakSet<object>();
+    this._resolvedMaskedSpanData = new WeakMap<object, Record<string, any>>();
     this._pendingMasks = new Set<Promise<unknown>>();
   }
 
@@ -723,8 +734,15 @@ export class NeatlogsSpanProcessor implements SpanProcessor {
           this.perfStats.spansExported += 1;
           if (!span.parentSpanId) {
             this._completionEligibleRoots.add(span as object);
+            this._resolvedMaskedSpanData.set(span as object, maskedSpanData);
             if (this.emitCompletionMarkers) {
-              this.emitCompletionMarker(span, traceId, resourceAttrs);
+              this.emitCompletionMarker(
+                span,
+                traceId,
+                resourceAttrs,
+                undefined,
+                maskedSpanData,
+              );
             }
           }
         })
@@ -795,10 +813,18 @@ export class NeatlogsSpanProcessor implements SpanProcessor {
     return !this._closed && this._completionEligibleRoots.has(span as object);
   }
 
-  async whenMaskComplete(span: ReadableSpan): Promise<boolean> {
+  async resolveMaskForCompletion(span: ReadableSpan): Promise<Record<string, any> | null> {
     const result = getScheduledMask(span as object);
-    if (!result) return false;
-    return (await result) !== null && !this._closed;
+    if (!result) return null;
+    const maskedSpanData = await result;
+    if (maskedSpanData === null || this._closed) return null;
+    if (isHttpSpan(span, maskedSpanData.attributes ?? {})) return null;
+    this._resolvedMaskedSpanData.set(span as object, maskedSpanData);
+    return maskedSpanData;
+  }
+
+  async whenMaskComplete(span: ReadableSpan): Promise<boolean> {
+    return (await this.resolveMaskForCompletion(span)) !== null;
   }
 
   private _markInterrupted(span: SdkSpan, cleanReason: string): void {
@@ -825,6 +851,7 @@ export class NeatlogsSpanProcessor implements SpanProcessor {
     traceId: string,
     resourceAttrs: Record<string, any>,
     markerTracer: Tracer = getNeatlogsTracer('neatlogs.internal'),
+    maskedSpanData?: Record<string, any>,
   ): void {
     try {
       const spanCtx: SpanContext = {
@@ -844,26 +871,50 @@ export class NeatlogsSpanProcessor implements SpanProcessor {
       marker.setAttribute('neatlogs.span.kind', 'Neatlogs.INTERNAL');
 
       // The completion marker may be exported in a batch without the root span.
-      // Carry the root-owned identity so ingestion can finalize the trace under
-      // the correct conversation and end-user without depending on batch order.
-      for (const key of [
-        'neatlogs.session.id',
-        'neatlogs.session.name',
-        'neatlogs.session.parent_id',
-        'neatlogs.session.feature.name',
-        'neatlogs.session.entry_point',
-        'neatlogs.end_user.id',
-        'neatlogs.end_user.metadata',
-      ]) {
-        const value = rootSpan.attributes[key];
-        if (value !== undefined) {
+      // Carry root-owned identity from the resolved post-mask span data so
+      // mask redactions/deletions are never bypassed via raw rootSpan.attributes.
+      const resolvedMasked =
+        maskedSpanData ?? this._resolvedMaskedSpanData.get(rootSpan as object);
+      const hasScheduledMask = getScheduledMask(rootSpan as object) !== undefined;
+      const identitySource: Record<string, unknown> =
+        resolvedMasked !== undefined
+          ? resolvedMasked.attributes && typeof resolvedMasked.attributes === 'object'
+            ? (resolvedMasked.attributes as Record<string, unknown>)
+            : {}
+          : hasScheduledMask
+            ? {}
+            : ((rootSpan.attributes ?? {}) as Record<string, unknown>);
+
+      for (const key of COMPLETION_MARKER_IDENTITY_KEYS) {
+        const value = identitySource[key];
+        if (typeof value === 'string') {
           marker.setAttribute(key, value);
         }
       }
 
-      // Copy resource tags
-      if (resourceAttrs['neatlogs.tags']) {
-        marker.setAttribute('neatlogs.tags', resourceAttrs['neatlogs.tags']);
+      // Copy resource tags from the resolved post-mask resource when available.
+      const tagSource: Record<string, unknown> =
+        resolvedMasked !== undefined
+          ? resolvedMasked.resource?.attributes &&
+            typeof resolvedMasked.resource.attributes === 'object'
+            ? (resolvedMasked.resource.attributes as Record<string, unknown>)
+            : resolvedMasked.resource && typeof resolvedMasked.resource === 'object'
+              ? (resolvedMasked.resource as Record<string, unknown>)
+              : {}
+          : hasScheduledMask
+            ? {}
+            : resourceAttrs;
+      const tags = tagSource['neatlogs.tags'];
+      if (typeof tags === 'string' && tags.length > 0) {
+        marker.setAttribute('neatlogs.tags', tags);
+      } else if (Array.isArray(tags) && tags.length > 0) {
+        if (tags.every((item): item is string => typeof item === 'string')) {
+          marker.setAttribute('neatlogs.tags', [...tags]);
+        } else if (tags.every((item): item is number => typeof item === 'number')) {
+          marker.setAttribute('neatlogs.tags', [...tags]);
+        } else if (tags.every((item): item is boolean => typeof item === 'boolean')) {
+          marker.setAttribute('neatlogs.tags', [...tags]);
+        }
       }
 
       marker.end();
@@ -1053,7 +1104,10 @@ export function sanitizeTerminationReason(reason: unknown): string {
 export class CompletionMarkerSpanProcessor implements SpanProcessor {
   private closed = false;
   private deferring = false;
-  private readonly deferredRoots: ReadableSpan[] = [];
+  private readonly deferredRoots: Array<{
+    span: ReadableSpan;
+    maskedSpanData: Record<string, any>;
+  }> = [];
   private readonly pending = new Set<Promise<void>>();
 
   constructor(
@@ -1073,11 +1127,11 @@ export class CompletionMarkerSpanProcessor implements SpanProcessor {
       return;
     if (!this.source.ownsSpan(span)) return;
     const task = this.source
-      .whenMaskComplete(span)
-      .then((eligible) => {
-        if (!eligible || this.closed) return;
-        if (this.deferring) this.deferredRoots.push(span);
-        else this.emit(span);
+      .resolveMaskForCompletion(span)
+      .then((maskedSpanData) => {
+        if (!maskedSpanData || this.closed) return;
+        if (this.deferring) this.deferredRoots.push({ span, maskedSpanData });
+        else this.emit(span, maskedSpanData);
       })
       .finally(() => {
         this.pending.delete(task);
@@ -1094,12 +1148,18 @@ export class CompletionMarkerSpanProcessor implements SpanProcessor {
     // The log-drain boundary has passed. Roots ending after this point must
     // emit immediately rather than being stranded in a second deferred batch.
     this.deferring = false;
-    for (const span of roots) this.emit(span);
+    for (const { span, maskedSpanData } of roots) this.emit(span, maskedSpanData);
   }
 
-  private emit(span: ReadableSpan): void {
+  private emit(span: ReadableSpan, maskedSpanData: Record<string, any>): void {
     const resourceAttrs = { ...span.resource.attributes };
-    this.source.emitCompletionMarker(span, span.spanContext().traceId, resourceAttrs, this.tracer);
+    this.source.emitCompletionMarker(
+      span,
+      span.spanContext().traceId,
+      resourceAttrs,
+      this.tracer,
+      maskedSpanData,
+    );
   }
 
   async forceFlush(): Promise<void> {
