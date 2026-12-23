@@ -32,102 +32,13 @@ export function wrapResponsesAsyncIterableStream(stream: any, span: Span): any {
     return stream;
   }
 
-  const textParts: string[] = [];
-  const toolCalls: any[] = [];
-  const streamBudget = newStreamCaptureBudget();
-  // The last response.completed / .failed / .incomplete payload.
-  let terminalResponse: any;
-  let errorEvent: any;
-  let finalized = false;
-  let eventCount = 0;
+  const { addEvent, finalize, fail, hasOutcome } = createResponsesStreamRecorder(span);
   let cancellationRequested = false;
-
-  const setEventCounts = () => {
-    span.setAttribute("neatlogs.stream.chunk_count", eventCount);
-    if (eventCount > DEFAULT_MAX_SEMANTIC_STREAM_EVENTS) {
-      span.setAttribute(
-        "neatlogs.stream.events_dropped",
-        eventCount - DEFAULT_MAX_SEMANTIC_STREAM_EVENTS,
-      );
-    }
-    applyStreamDiagnostics(span, streamBudget);
-  };
-
-  const finalize = (interrupted = false) => {
-    if (finalized) return;
-    finalized = true;
-    setEventCounts();
-    finalizeResponsesResponse(
-      span,
-      terminalResponse,
-      textParts.join(""),
-      interrupted,
-      toolCalls,
-      errorEvent,
-    );
-  };
-
-  const fail = (error: unknown) => {
-    if (finalized) return;
-    finalized = true;
-    setEventCounts();
-    applyResponsesResponseAttributes(
-      span,
-      terminalResponse,
-      textParts.join(""),
-      toolCalls,
-    );
-    recordFailure(span, error);
-    span.end();
-  };
 
   // The OpenAI SDK ends the iterator quietly when the request is aborted, so
   // an abort with no terminal event would otherwise look like a clean finish.
   const abortedBySdk = () =>
-    !terminalResponse && !errorEvent && stream?.controller?.signal?.aborted === true;
-
-  const addEvent = (event: any) => {
-    const index = eventCount++;
-    if (index < DEFAULT_MAX_SEMANTIC_STREAM_EVENTS) {
-      const delta = typeof event?.delta === "string" ? event.delta : "";
-      span.addEvent("neatlogs.stream.chunk", {
-        "neatlogs.stream.chunk.index": index,
-        "neatlogs.stream.chunk.summary": safeStringify({
-          type: event?.type ?? "unknown",
-          delta_bytes: utf8ByteLength(delta, DEFAULT_MAX_STREAM_CAPTURE_BYTES),
-          has_response: event?.response != null,
-        }),
-      });
-    }
-    if (
-      event?.type === "response.output_text.delta" &&
-      typeof event.delta === "string"
-    ) {
-      retainStreamString(streamBudget, event.delta, (value) => {
-        textParts.push(value);
-      });
-    } else if (
-      event?.type === "response.output_item.done" &&
-      event.item?.type === "function_call"
-    ) {
-      // Kept for a stream that breaks before its terminal event.
-      retainStreamString(
-        streamBudget,
-        safeStringify(event.item.arguments ?? ""),
-        () => {
-          toolCalls.push(event.item);
-        },
-      );
-    } else if (
-      event?.type === "response.completed" ||
-      event?.type === "response.failed" ||
-      event?.type === "response.incomplete"
-    ) {
-      terminalResponse = event.response;
-    } else if (event?.type === "error") {
-      errorEvent = event;
-    }
-  };
+    !hasOutcome() && stream?.controller?.signal?.aborted === true;
 
   // A proxy preserves the OpenAI stream's public surface. Binding methods back
   // to the original object also avoids breaking SDK classes with private fields.
@@ -179,6 +90,105 @@ export function wrapResponsesAsyncIterableStream(stream: any, span: Span): any {
       return typeof value === "function" ? value.bind(target) : value;
     },
   });
+}
+
+/** Collect `response.*` events onto a span, however the caller consumes them. */
+export function createResponsesStreamRecorder(span: Span) {
+  const textParts: string[] = [];
+  const toolCalls: any[] = [];
+  const streamBudget = newStreamCaptureBudget();
+  // The last response.completed / .failed / .incomplete payload.
+  let terminalResponse: any;
+  let errorEvent: any;
+  let finalized = false;
+  let eventCount = 0;
+
+  const setEventCounts = () => {
+    span.setAttribute("neatlogs.stream.chunk_count", eventCount);
+    if (eventCount > DEFAULT_MAX_SEMANTIC_STREAM_EVENTS) {
+      span.setAttribute(
+        "neatlogs.stream.events_dropped",
+        eventCount - DEFAULT_MAX_SEMANTIC_STREAM_EVENTS,
+      );
+    }
+    applyStreamDiagnostics(span, streamBudget);
+  };
+
+  const finalize = (interrupted = false) => {
+    if (finalized) return;
+    finalized = true;
+    setEventCounts();
+    finalizeResponsesResponse(
+      span,
+      terminalResponse,
+      textParts.join(""),
+      interrupted,
+      toolCalls,
+      errorEvent,
+    );
+  };
+
+  const fail = (error: unknown) => {
+    if (finalized) return;
+    finalized = true;
+    setEventCounts();
+    applyResponsesResponseAttributes(
+      span,
+      terminalResponse,
+      textParts.join(""),
+      toolCalls,
+    );
+    recordFailure(span, error);
+    span.end();
+  };
+
+  const addEvent = (event: any) => {
+    const index = eventCount++;
+    if (index < DEFAULT_MAX_SEMANTIC_STREAM_EVENTS) {
+      const delta = typeof event?.delta === "string" ? event.delta : "";
+      span.addEvent("neatlogs.stream.chunk", {
+        "neatlogs.stream.chunk.index": index,
+        "neatlogs.stream.chunk.summary": safeStringify({
+          type: event?.type ?? "unknown",
+          delta_bytes: utf8ByteLength(delta, DEFAULT_MAX_STREAM_CAPTURE_BYTES),
+          has_response: event?.response != null,
+        }),
+      });
+    }
+    if (
+      event?.type === "response.output_text.delta" &&
+      typeof event.delta === "string"
+    ) {
+      retainStreamString(streamBudget, event.delta, (value) => {
+        textParts.push(value);
+      });
+    } else if (
+      event?.type === "response.output_item.done" &&
+      event.item?.type === "function_call"
+    ) {
+      // Kept for a stream that breaks before its terminal event.
+      retainStreamString(
+        streamBudget,
+        safeStringify(event.item.arguments ?? ""),
+        () => {
+          toolCalls.push(event.item);
+        },
+      );
+    } else if (
+      event?.type === "response.completed" ||
+      event?.type === "response.failed" ||
+      event?.type === "response.incomplete"
+    ) {
+      terminalResponse = event.response;
+    } else if (event?.type === "error") {
+      errorEvent = event;
+    }
+  };
+
+  /** Whether the API already said how the response ended. */
+  const hasOutcome = () => Boolean(terminalResponse || errorEvent);
+
+  return { addEvent, finalize, fail, hasOutcome };
 }
 
 /**

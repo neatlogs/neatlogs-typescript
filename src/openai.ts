@@ -8,7 +8,9 @@
  *
  * Intercepts:
  *   - client.chat.completions.create() — non-streaming and streaming
+ *   - client.chat.completions.parse() / .stream() — SDK helpers
  *   - client.responses.create() — Responses API
+ *   - client.responses.parse() / .stream() — SDK helpers
  *
  * Also exports traceTool() to wrap user-defined tool functions with TOOL spans.
  */
@@ -20,6 +22,7 @@ import { getProviderTracer } from "./core/auto-root.js";
 import { ChoiceAccumulator } from "./core/choice-accumulator.js";
 import { captureMedia } from "./core/media.js";
 import {
+  createResponsesStreamRecorder,
   finalizeResponsesResponse,
   sanitizedJsonToolArguments,
   wrapResponsesAsyncIterableStream,
@@ -110,8 +113,20 @@ function wrapNamespace(target: any, path: string[]): any {
       ) {
         return tracedChatCompletionsCreate(value.bind(obj));
       }
+      if (pathStr === "chat.completions.parse" && typeof value === "function") {
+        return tracedChatCompletionsCreate(value.bind(obj), "parse");
+      }
+      if (pathStr === "chat.completions.stream" && typeof value === "function") {
+        return tracedChatCompletionsStream(value.bind(obj));
+      }
       if (pathStr === "responses.create" && typeof value === "function") {
         return tracedResponsesCreate(value.bind(obj));
+      }
+      if (pathStr === "responses.parse" && typeof value === "function") {
+        return tracedResponsesCreate(value.bind(obj), "parse");
+      }
+      if (pathStr === "responses.stream" && typeof value === "function") {
+        return tracedResponsesStream(value.bind(obj));
       }
 
       if (
@@ -135,107 +150,26 @@ function isNamespace(path: string[]): boolean {
 }
 
 // ---------------------------------------------------------------------------
-// chat.completions.create — non-streaming + streaming
+// chat.completions.create / parse — non-streaming + streaming
 // ---------------------------------------------------------------------------
 
-function tracedChatCompletionsCreate(original: (...args: any[]) => any) {
+function tracedChatCompletionsCreate(
+  original: (...args: any[]) => any,
+  method: "create" | "parse" = "create",
+) {
   return function (opts: any, ...rest: any[]): any {
-    const tracer = getProviderTracer(TRACER_NAME);
-    const model = opts?.model ?? "";
-    const messages: any[] = opts?.messages ?? [];
     const isStream = opts?.stream === true;
+    // A saved create() response has no parsed output, so parse() always runs live.
+    const replayable = method === "create" && !isStream && rest.length === 0;
+    const span = startChatSpan(`openai.chat.completions.${method}`, opts, isStream);
+    if (isStream) opts = withStreamUsage(opts);
 
-    const span = tracer.startSpan(
-      "openai.chat.completions.create",
-      {
-        attributes: {
-          "neatlogs.span.kind": "LLM",
-          "neatlogs.llm.provider": "openai",
-          "neatlogs.llm.system": "openai",
-          "neatlogs.llm.model_name": model,
-          "neatlogs.llm.is_streaming": isStream,
-        },
-      },
-      getNeatlogsParentContext(),
-    );
-
-    // Input messages
-    for (let i = 0; i < messages.length; i++) {
-      const msg = messages[i];
-      span.setAttribute(
-        `neatlogs.llm.input_messages.${i}.role`,
-        msg.role ?? "",
-      );
-      if (typeof msg.content === "string") {
-        span.setAttribute(
-          `neatlogs.llm.input_messages.${i}.content`,
-          msg.content,
-        );
-      } else if (msg.content) {
-        const capturedContent = captureMedia(
-          span,
-          `neatlogs.llm.input_messages.${i}`,
-          msg.content,
-          "input",
-        );
-        span.setAttribute(
-          `neatlogs.llm.input_messages.${i}.content`,
-          safeStringify(capturedContent),
-        );
-      }
-      if (msg.tool_call_id) {
-        span.setAttribute(
-          `neatlogs.llm.input_messages.${i}.tool_call_id`,
-          msg.tool_call_id,
-        );
-      }
-    }
-
-    // Tools
-    if (opts?.tools) {
-      for (let i = 0; i < opts.tools.length; i++) {
-        const tool = opts.tools[i] ?? {};
-        const fn = tool.function ?? {};
-        span.setAttribute(
-          `neatlogs.llm.tools.${i}.type`,
-          tool.type ?? "function",
-        );
-        span.setAttribute(
-          `neatlogs.llm.tools.${i}.definition`,
-          safeStringify(tool),
-        );
-        span.setAttribute(`neatlogs.llm.tools.${i}.name`, fn.name ?? "");
-        if (fn.description)
-          span.setAttribute(
-            `neatlogs.llm.tools.${i}.description`,
-            fn.description,
-          );
-        if (fn.parameters)
-          span.setAttribute(
-            `neatlogs.llm.tools.${i}.input_schema`,
-            safeStringify(fn.parameters),
-          );
-      }
-    }
-
-    // Invocation parameters
-    setInvocationParams(span, opts);
-
-    // Force stream_options.include_usage for streaming
-    if (isStream) {
-      opts = { ...opts };
-      const streamOpts = opts.stream_options ?? {};
-      if (!streamOpts.include_usage) {
-        opts.stream_options = { ...streamOpts, include_usage: true };
-      }
-    }
-
-    const captureResponse = prepareProviderCapture(span, 'openai.chat.completions.create', opts, !isStream && rest.length === 0);
+    const captureResponse = prepareProviderCapture(span, 'openai.chat.completions.create', opts, replayable);
     let result: any;
     let replayed = false;
     let resolveReplay: ((raw: boolean) => any) | undefined;
     try {
-      const consumeReplay = withNeatlogsSpan(span, () => prepareProviderReplay('openai.chat.completions.create', opts, !isStream && rest.length === 0));
+      const consumeReplay = withNeatlogsSpan(span, () => prepareProviderReplay('openai.chat.completions.create', opts, replayable));
       const execute = (raw = false) => withNeatlogsSpan(span, () => {
         const saved = consumeReplay?.consume(!raw);
         replayed = saved !== undefined;
@@ -263,8 +197,127 @@ function tracedChatCompletionsCreate(original: (...args: any[]) => any) {
   };
 }
 
+function startChatSpan(name: string, opts: any, isStream: boolean): Span {
+  const tracer = getProviderTracer(TRACER_NAME);
+  const model = opts?.model ?? "";
+  const messages: any[] = opts?.messages ?? [];
+
+  const span = tracer.startSpan(
+    name,
+    {
+      attributes: {
+        "neatlogs.span.kind": "LLM",
+        "neatlogs.llm.provider": "openai",
+        "neatlogs.llm.system": "openai",
+        "neatlogs.llm.model_name": model,
+        "neatlogs.llm.is_streaming": isStream,
+      },
+    },
+    getNeatlogsParentContext(),
+  );
+
+  // Input messages
+  for (let i = 0; i < messages.length; i++) {
+    const msg = messages[i];
+    span.setAttribute(
+      `neatlogs.llm.input_messages.${i}.role`,
+      msg.role ?? "",
+    );
+    if (typeof msg.content === "string") {
+      span.setAttribute(
+        `neatlogs.llm.input_messages.${i}.content`,
+        msg.content,
+      );
+    } else if (msg.content) {
+      const capturedContent = captureMedia(
+        span,
+        `neatlogs.llm.input_messages.${i}`,
+        msg.content,
+        "input",
+      );
+      span.setAttribute(
+        `neatlogs.llm.input_messages.${i}.content`,
+        safeStringify(capturedContent),
+      );
+    }
+    if (msg.tool_call_id) {
+      span.setAttribute(
+        `neatlogs.llm.input_messages.${i}.tool_call_id`,
+        msg.tool_call_id,
+      );
+    }
+  }
+
+  // Tools
+  if (opts?.tools) {
+    for (let i = 0; i < opts.tools.length; i++) {
+      const tool = opts.tools[i] ?? {};
+      const fn = tool.function ?? {};
+      span.setAttribute(
+        `neatlogs.llm.tools.${i}.type`,
+        tool.type ?? "function",
+      );
+      span.setAttribute(
+        `neatlogs.llm.tools.${i}.definition`,
+        safeStringify(tool),
+      );
+      span.setAttribute(`neatlogs.llm.tools.${i}.name`, fn.name ?? "");
+      if (fn.description)
+        span.setAttribute(
+          `neatlogs.llm.tools.${i}.description`,
+          fn.description,
+        );
+      if (fn.parameters)
+        span.setAttribute(
+          `neatlogs.llm.tools.${i}.input_schema`,
+          safeStringify(fn.parameters),
+        );
+    }
+  }
+
+  // Invocation parameters
+  setInvocationParams(span, opts);
+  return span;
+}
+
+/** The SDK bills a stream's usage in a last chunk that has to be asked for. */
+function withStreamUsage(opts: any): any {
+  if (opts?.stream_options?.include_usage) return opts;
+  return {
+    ...opts,
+    stream_options: { ...opts?.stream_options, include_usage: true },
+  };
+}
+
 // ---------------------------------------------------------------------------
-// responses.create
+// chat.completions.stream() — returns a ChatCompletionStream object
+// ---------------------------------------------------------------------------
+
+function tracedChatCompletionsStream(original: (...args: any[]) => any) {
+  return function (opts: any, ...rest: any[]): any {
+    const span = startChatSpan("openai.chat.completions.stream", opts, true);
+    let stream: any;
+    try {
+      stream = withNeatlogsSpan(span, () => original(withStreamUsage(opts), ...rest));
+    } catch (err) {
+      recordError(span, err);
+      throw err;
+    }
+
+    const accumulator = new ChoiceAccumulator();
+    const safeSpan = mediaSafeAccumulatorSpan(span);
+    stream.on("chunk", (chunk: any) => accumulator.addChunk(span, chunk));
+    // The SDK emits 'error' or 'abort' first and always 'end' last.
+    stream.on("error", (err: unknown) => accumulator.fail(safeSpan, err));
+    stream.on("end", () =>
+      accumulator.finish(safeSpan, stream.aborted && !accumulator.hasFinishReason()),
+    );
+    return stream;
+  };
+}
+
+// ---------------------------------------------------------------------------
+// responses.create / parse
 // ---------------------------------------------------------------------------
 
 
@@ -322,42 +375,21 @@ function preserveResponseHelpers(result: any, span: Span, finalize: (value: any)
   });
 }
 
-function tracedResponsesCreate(original: (...args: any[]) => any) {
+function tracedResponsesCreate(
+  original: (...args: any[]) => any,
+  method: "create" | "parse" = "create",
+) {
   return function (opts: any, ...rest: any[]): any {
-    const tracer = getProviderTracer(TRACER_NAME);
-    const model = opts?.model ?? "";
     const isStream = opts?.stream === true;
+    const replayable = method === "create" && !isStream && rest.length === 0;
+    const span = startResponsesSpan(`openai.responses.${method}`, opts, isStream);
 
-    const span = tracer.startSpan(
-      "openai.responses.create",
-      {
-        attributes: {
-          "neatlogs.span.kind": "LLM",
-          "neatlogs.llm.provider": "openai",
-          "neatlogs.llm.system": "openai",
-          "neatlogs.llm.model_name": model,
-          "neatlogs.llm.is_streaming": isStream,
-          "input.value": "",
-        },
-      },
-      getNeatlogsParentContext(),
-    );
-
-    const capturedInput = captureMedia(
-      span,
-      "neatlogs.llm.input_messages.0",
-      opts?.input,
-      "input",
-    );
-    span.setAttribute("input.value", safeStringify(capturedInput ?? ""));
-    setInvocationParams(span, opts);
-
-    const captureResponse = prepareProviderCapture(span, 'openai.responses.create', opts, !isStream && rest.length === 0);
+    const captureResponse = prepareProviderCapture(span, 'openai.responses.create', opts, replayable);
     let result: any;
     let replayed = false;
     let resolveReplay: ((raw: boolean) => any) | undefined;
     try {
-      const consumeReplay = withNeatlogsSpan(span, () => prepareProviderReplay('openai.responses.create', opts, !isStream && rest.length === 0));
+      const consumeReplay = withNeatlogsSpan(span, () => prepareProviderReplay('openai.responses.create', opts, replayable));
       const execute = (raw = false) => withNeatlogsSpan(span, () => {
         const saved = consumeReplay?.consume(!raw);
         replayed = saved !== undefined;
@@ -382,6 +414,64 @@ function tracedResponsesCreate(original: (...args: any[]) => any) {
       isStream,
       resolveReplay,
     );
+  };
+}
+
+function startResponsesSpan(name: string, opts: any, isStream: boolean): Span {
+  const tracer = getProviderTracer(TRACER_NAME);
+  const model = opts?.model ?? "";
+
+  const span = tracer.startSpan(
+    name,
+    {
+      attributes: {
+        "neatlogs.span.kind": "LLM",
+        "neatlogs.llm.provider": "openai",
+        "neatlogs.llm.system": "openai",
+        "neatlogs.llm.model_name": model,
+        "neatlogs.llm.is_streaming": isStream,
+        "input.value": "",
+      },
+    },
+    getNeatlogsParentContext(),
+  );
+
+  const capturedInput = captureMedia(
+    span,
+    "neatlogs.llm.input_messages.0",
+    opts?.input,
+    "input",
+  );
+  span.setAttribute("input.value", safeStringify(capturedInput ?? ""));
+  setInvocationParams(span, opts);
+  return span;
+}
+
+// ---------------------------------------------------------------------------
+// responses.stream() — returns a ResponseStream object
+// ---------------------------------------------------------------------------
+
+function tracedResponsesStream(original: (...args: any[]) => any) {
+  return function (opts: any, ...rest: any[]): any {
+    // `response_id` re-reads an existing response; it is not a new model call.
+    if (opts?.response_id) return original(opts, ...rest);
+
+    const span = startResponsesSpan("openai.responses.stream", opts, true);
+    let stream: any;
+    try {
+      stream = withNeatlogsSpan(span, () => original(opts, ...rest));
+    } catch (err) {
+      recordError(span, err);
+      throw err;
+    }
+
+    const recorder = createResponsesStreamRecorder(span);
+    stream.on("event", recorder.addEvent);
+    stream.on("error", recorder.fail);
+    stream.on("end", () =>
+      recorder.finalize(stream.aborted && !recorder.hasOutcome()),
+    );
+    return stream;
   };
 }
 
