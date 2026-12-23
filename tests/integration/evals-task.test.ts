@@ -42,7 +42,7 @@ let startedCases: Record<string, unknown>[] = [];
 let runState: string;
 let legacyApp: boolean;
 let deadlineAt: string, comparisonLatency: number, traceNotReady: boolean, firstTraceLatency: number;
-let comparisonOutcome: (request: number) => 'reply' | 'drop' | 'fail' | 'stall', comparisonRequests: number, statusLatency: number;
+let comparisonOutcome: (request: number) => 'reply' | 'drop' | 'fail' | 'stall' | 'unauthorized', comparisonRequests: number, statusLatency: number;
 const clients: Client[] = [];
 beforeEach(async () => {
   gateLatency = 0; disconnectGate = 0;
@@ -69,6 +69,7 @@ beforeEach(async () => {
         if (outcome === 'drop') { request.socket.destroy(); return; }
         if (outcome === 'stall') { await new Promise(resolve => response.once('close', resolve)); return; }
         if (outcome === 'fail') { response.writeHead(503, { 'Content-Type': 'application/json' }); response.end(JSON.stringify({ success: false })); return; }
+        if (outcome === 'unauthorized') { response.writeHead(401, { 'Content-Type': 'application/json' }); response.end(JSON.stringify({ success: false, code: 'UNAUTHORIZED' })); return; }
         const complete = comparisonsUntilReady-- <= 0;
         const after = new URL(path, 'http://localhost').searchParams.get('after');
         const start = after ? comparisonRows.findIndex(row => row.key === after) + 1 : 0;
@@ -511,6 +512,19 @@ describe('task evaluation over the public HTTP contract', () => {
       })).rejects.toThrow('could not be confirmed before its deadline');
       expect(comparisonRequests).toBe(2);
     } finally { timers.mockRestore(); clock.mockRestore(); }
+  });
+  it('reports a failed sign-in renewal on a poll that ends after the deadline', async () => {
+    comparisonsUntilReady = 100;
+    comparisonOutcome = request => request === 0 ? 'reply' : 'unauthorized';
+    // The renewal outlasts the poll's time limit, then fails.
+    const refreshAccessToken = async () => {
+      await new Promise(resolve => setTimeout(resolve, 700));
+      throw new Error('CLI sign-in could not be renewed. Sign in again and resume the saved run.');
+    };
+    await expect(runEval({ grading, dataset: datasetId!, label: 'lost sign-in', waitTimeoutMillis: 1500,
+      api: { projectId: projectId!, token: 'task-token', baseUrl, refreshAccessToken }, task: () => 'answer',
+    })).rejects.toThrow('CLI sign-in could not be renewed');
+    expect(comparisonRequests).toBe(2);
   });
   it.each([
     { gateVerdict: 'pass', exitCode: 0, droppedReplies: 1 },

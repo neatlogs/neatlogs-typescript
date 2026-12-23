@@ -74,7 +74,11 @@ export class LocalRunApi {
         if (attempt === 0 && [500, 502, 503, 504].includes(response.status)) { await response.body?.cancel(); retriedFailure = true; continue; }
         if (response.status === 401 && !renewed && this.refreshAccessToken) {
           await response.body?.cancel();
-          this.token = await this.refreshAccessToken(sentToken);
+          try { this.token = await this.refreshAccessToken(sentToken); }
+          catch (error) {
+            // The API refused the request; report why, never as a timeout or an uncertain write.
+            throw new LocalRunApiError(error instanceof Error && error.message ? error.message : 'Sign-in could not be renewed.', 401, 'CREDENTIAL_RENEWAL_FAILED');
+          }
           renewed = true;
           continue;
         }
