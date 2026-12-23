@@ -44,6 +44,7 @@ import {
   getActiveNeatlogsSpan,
   getNeatlogsActiveContext,
   getNeatlogsParentContext,
+  getCurrentTraceRoot,
   getNeatlogsRootSpan,
   getNeatlogsTracer,
   withNeatlogsSpan,
@@ -240,7 +241,7 @@ export function _finalizePromptCapture(
  */
 export function setTraceOutput(value: unknown): void {
   try {
-    const span = getNeatlogsRootSpan() ?? getActiveNeatlogsSpan();
+    const span = getCurrentTraceRoot();
     if (!span) return;
     const captured = captureMedia(
       span,
@@ -251,6 +252,30 @@ export function setTraceOutput(value: unknown): void {
     span.setAttribute('neatlogs.trace.output', safeJsonDumps(captured));
   } catch (err) {
     logger.warn(`[setTraceOutput] failed to set trace output: ${err}`);
+  }
+}
+
+/**
+ * Declare the trace's input explicitly, on the trace ROOT span, for example
+ * the user's message when the root's own arguments are not a readable input.
+ * Stamped as `neatlogs.input.value`, which the backend reads before any
+ * derived input. No-op when called outside an active trace. Never throws.
+ *
+ * @param value - The value to show as the trace's input.
+ */
+export function setTraceInput(value: unknown): void {
+  try {
+    const span = getCurrentTraceRoot();
+    if (!span) return;
+    const captured = captureMedia(
+      span,
+      'neatlogs.input.value',
+      serializeObj(value),
+      'input',
+    );
+    span.setAttribute('neatlogs.input.value', safeJsonDumps(captured));
+  } catch (err) {
+    logger.warn(`[setTraceInput] failed to set trace input: ${err}`);
   }
 }
 

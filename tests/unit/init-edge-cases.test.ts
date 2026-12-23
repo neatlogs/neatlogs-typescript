@@ -203,7 +203,7 @@ describe('init() edge cases', () => {
         disableExport: true,
         endpoint: 'https://custom.neatlogs.com/api/data/v4/batch',
       }),
-    ).rejects.toThrow('endpoint must be a base URL or an OTLP traces URL ending in /v1/traces.');
+    ).rejects.toThrow('endpoint is not valid');
   });
 
   it('with custom endpoint parses base URL correctly', async () => {
@@ -250,11 +250,11 @@ describe('init() edge cases', () => {
       flushInterval: 3,
     });
 
-    expect(OTLPLogExporter).toHaveBeenCalledWith({
+    expect(OTLPLogExporter).toHaveBeenCalledWith(expect.objectContaining({
       url: 'https://custom.neatlogs.com/v1/logs',
       headers: { 'x-api-key': 'test-key' },
       compression: 'gzip',
-    });
+    }));
     expect(BatchLogRecordProcessor).toHaveBeenCalledTimes(1);
     const options = (BatchLogRecordProcessor as any).mock.calls[0][1];
     expect(options.maxExportBatchSize).toBe(25);

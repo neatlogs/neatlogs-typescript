@@ -10,7 +10,7 @@
  */
 
 import { trace, SpanStatusCode, type Span } from '@opentelemetry/api';
-import { getNeatlogsTracer, getNeatlogsBaseContext } from './core/provider.js';
+import { getNeatlogsTracer, getNeatlogsBaseContext, claimCallbackRoot, registerCallbackRootLookup } from './core/provider.js';
 import { captureMedia } from './core/media.js';
 import { recordFailure } from './core/span-outcome.js';
 
@@ -20,7 +20,20 @@ const TRACER_NAME = 'neatlogs.openai_agents';
 // Public API
 // ---------------------------------------------------------------------------
 
+// The SDK keeps the running trace in this shared storage.
+const AGENTS_STORAGE = Symbol.for('openai.agents.core.asyncLocalStorage');
+
+// Open trace roots by the SDK's trace id.
+const openRoots: Map<string, Span> = new Map();
+
+/** The trace root of the agent run this code runs in, for setTraceInput() inside a tool or guardrail. */
+function currentAgentsRoot(): Span | undefined {
+  const store = (globalThis as any)[AGENTS_STORAGE]?.getStore?.();
+  return store?.active === false ? undefined : openRoots.get(String(store?.trace?.traceId ?? ''));
+}
+
 export function openaiAgentsProcessor(): any {
+  registerCallbackRootLookup(currentAgentsRoot);
   return new NeatlogsTraceProcessor();
 }
 
@@ -58,6 +71,8 @@ class NeatlogsTraceProcessor {
     const span = tracer.startSpan('openai_agents.trace', { attributes: attrs }, getNeatlogsBaseContext());
     const key = String(traceId ?? `trace_${Date.now()}`);
     this._spans.set(key, span);
+    openRoots.set(key, span);
+    claimCallbackRoot(span);
     this._startTimes.set(key, Date.now());
   }
 
@@ -86,6 +101,7 @@ class NeatlogsTraceProcessor {
     }
     span.end();
     this._spans.delete(key);
+    if (openRoots.get(key) === span) openRoots.delete(key);
     this._startTimes.delete(key);
     this._rootInputDone.delete(key);
     this._inputSeen.delete(key);
@@ -301,7 +317,8 @@ class NeatlogsTraceProcessor {
   }
 
   shutdown(): void {
-    for (const [, span] of this._spans) {
+    for (const [key, span] of this._spans) {
+      if (openRoots.get(key) === span) openRoots.delete(key);
       span.setStatus({ code: SpanStatusCode.ERROR, message: 'Processor shutdown before span completed' });
       span.end();
     }

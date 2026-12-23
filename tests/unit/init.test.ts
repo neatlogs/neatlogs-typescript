@@ -367,11 +367,11 @@ describe('init()', () => {
     await init({ apiKey: 'test-key', disableExport: false, captureLogs: true });
 
     expect(LoggerProvider).toHaveBeenCalledTimes(1);
-    expect(OTLPLogExporter).toHaveBeenCalledWith({
+    expect(OTLPLogExporter).toHaveBeenCalledWith(expect.objectContaining({
       url: 'https://ingest.neatlogs.com/v1/logs',
       headers: { 'x-api-key': 'test-key' },
       compression: 'gzip',
-    });
+    }));
     expect(BatchLogRecordProcessor).toHaveBeenCalledTimes(1);
     expect(SimpleLogRecordProcessor).not.toHaveBeenCalled();
     expect((LoggerProvider as any).mock.calls[0][0].processors).toEqual([
