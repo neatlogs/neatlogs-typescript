@@ -76,7 +76,7 @@ import {
 } from "./core/upload-authority.js";
 import type { InitOptions } from "./types.js";
 import { resolveIngestBaseUrl, resolveInitEndpoint } from "./core/endpoint.js";
-import { withoutAmbientLogHeaders } from "./core/otlp-http-options.js";
+import { otlpLogExporterConfig } from "./core/otlp-http-options.js";
 export { resolveIngestBaseUrl, resolveInitEndpoint };
 
 const logger = getLogger();
@@ -681,7 +681,7 @@ async function _performInit(options: InitOptions): Promise<void> {
       const logsEndpoint = endpoint.endsWith("/v1/logs")
         ? endpoint
         : `${baseUrl}/v1/logs`;
-      const otlpLogExporter = withoutAmbientLogHeaders(logsEndpoint, () => new OTLPLogExporter({
+      const otlpLogExporter = new OTLPLogExporter(otlpLogExporterConfig({
         url: logsEndpoint,
         headers: resolvedKey ? { "x-api-key": resolvedKey } : undefined,
         compression: CompressionAlgorithm.GZIP,

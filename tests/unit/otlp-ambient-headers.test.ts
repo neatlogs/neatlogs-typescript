@@ -1,11 +1,12 @@
 import http from 'node:http';
+import { SHARE_ENV, Worker } from 'node:worker_threads';
 import type { AddressInfo } from 'node:net';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { OTLPLogExporter } from '@opentelemetry/exporter-logs-otlp-proto';
 import { LoggerProvider, SimpleLogRecordProcessor } from '@opentelemetry/sdk-logs';
 import { NodeTracerProvider } from '@opentelemetry/sdk-trace-node';
 import { SimpleSpanProcessor } from '@opentelemetry/sdk-trace-base';
-import { withoutAmbientLogHeaders } from '../../src/core/otlp-http-options.js';
+import { otlpLogExporterConfig } from '../../src/core/otlp-http-options.js';
 import { OTLPTraceExporter } from '../../src/core/otlp-trace-exporter.js';
 
 // Real requests to a local server that stands in for each host.
@@ -36,7 +37,12 @@ async function send(signal: 'traces' | 'logs', host: string) {
     await provider.forceFlush();
     await provider.shutdown();
   } else {
-    const exporter = withoutAmbientLogHeaders(url, () => new OTLPLogExporter({ url, headers, httpAgentOptions: toLocal } as any));
+    // The hosted config brings its own agent, so its lookup is pointed at the local server here.
+    const config: any = otlpLogExporterConfig({ url, headers });
+    const own = config.httpAgentOptions;
+    const exporter = new OTLPLogExporter({ ...config, httpAgentOptions: own
+      ? async (protocol: string) => { const agent = await own(protocol); Object.assign(agent.options, toLocal); return agent; }
+      : toLocal } as any);
     const processor = new SimpleLogRecordProcessor(exporter);
     const provider = new LoggerProvider({ processors: [processor] } as any);
     (provider as any).addLogRecordProcessor?.(processor);
@@ -59,4 +65,19 @@ describe.each(['traces', 'logs'] as const)('OTEL_EXPORTER_OTLP_HEADERS on %s', (
     const [headers] = await send(signal, 'collector.internal');
     expect(headers).toMatchObject({ 'x-api-key': 'neatlogs-key', authorization: 'Bearer other-vendor', 'x-vendor-key': 'secret', 'x-encoded': 'hidden', 'x-signal-key': 'per-signal' });
   });
+});
+
+it('hosted setup never changes the environment other threads share', async () => {
+  // A worker sharing process.env watches the variable while this thread sets up hosted exporters.
+  const watcher = new Worker(`
+    const { parentPort } = require('node:worker_threads');
+    let missing = 0, run = true; parentPort.on('message', () => { run = false; });
+    (function look() { for (let i = 0; i < 2000; i++) if (!process.env.OTEL_EXPORTER_OTLP_HEADERS) missing++;
+      if (run) setImmediate(look); else { parentPort.postMessage(missing); parentPort.close(); } })();
+    parentPort.postMessage('ready');`, { eval: true, env: SHARE_ENV });
+  await new Promise((resolve) => watcher.once('message', resolve));
+  for (let i = 0; i < 500; i++) new OTLPLogExporter(otlpLogExporterConfig({ url: 'https://ingest.neatlogs.com/v1/logs', headers: { 'x-api-key': 'k' } }) as any);
+  const missing = new Promise((resolve) => watcher.once('message', resolve));
+  watcher.postMessage('stop');
+  expect(await missing).toBe(0);
 });

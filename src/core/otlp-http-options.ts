@@ -1,5 +1,8 @@
+import { Agent as HttpAgent, type Agent, type ClientRequest } from 'node:http';
+import { Agent as HttpsAgent } from 'node:https';
 import type { OTLPExporterNodeConfigBase } from '@opentelemetry/otlp-exporter-base';
 import { convertLegacyHttpOptions } from '@opentelemetry/otlp-exporter-base/node-http';
+import { __version__ } from '../version.js';
 
 function isNeatlogsHost(url: string | undefined): boolean {
   try {
@@ -26,19 +29,30 @@ export function otlpHttpOptions(
   return { ...options, headers: () => ({ ...(config.headers as Record<string, string>), ...required }) };
 }
 
-const AMBIENT_LOG_HEADERS = ['OTEL_EXPORTER_OTLP_HEADERS', 'OTEL_EXPORTER_OTLP_LOGS_HEADERS'];
+type AgentFactory = (protocol: string) => Promise<Agent>;
 
 /**
- * The same rule for the upstream log exporter. It reads the variables itself, in its constructor, and
- * decodes the names, so they are hidden for that one synchronous call instead of being overridden by name.
+ * Config for the upstream log exporter with the same rule. It merges the inherited headers itself, so
+ * for NeatLogs addresses they are dropped where the request is made: the agent sees every header before
+ * anything is sent. Nothing shared is changed, so exporters set up in parallel cannot affect each other.
  */
-export function withoutAmbientLogHeaders<T>(url: string, construct: () => T): T {
-  if (!isNeatlogsHost(url)) return construct();
-  const saved = AMBIENT_LOG_HEADERS.map((name) => [name, process.env[name]] as const);
-  for (const [name] of saved) delete process.env[name];
-  try {
-    return construct();
-  } finally {
-    for (const [name, value] of saved) if (value !== undefined) process.env[name] = value;
-  }
+export function otlpLogExporterConfig<T extends { url: string; headers?: Record<string, string> }>(
+  config: T,
+): T & { httpAgentOptions?: AgentFactory } {
+  if (!isNeatlogsHost(config.url)) return config;
+  return { ...config, httpAgentOptions: async (protocol) => ownHeadersAgent(protocol, config.url, config.headers ?? {}) };
+}
+
+function ownHeadersAgent(protocol: string, url: string, own: Record<string, string>): Agent {
+  const agent = protocol === 'http:' ? new HttpAgent({ keepAlive: true }) : new HttpsAgent({ keepAlive: true });
+  // Node calls this once per request, with the headers set and the socket not yet assigned.
+  const internals = agent as unknown as { addRequest(request: ClientRequest, ...rest: unknown[]): void };
+  const addRequest = internals.addRequest.bind(agent);
+  internals.addRequest = (request, ...rest) => {
+    for (const name of request.getHeaderNames()) request.removeHeader(name);
+    const headers = { Host: new URL(url).host, 'User-Agent': `Neatlogs/${__version__}`, 'Content-Type': 'application/x-protobuf', ...own };
+    for (const [name, value] of Object.entries(headers)) request.setHeader(name, value);
+    addRequest(request, ...rest);
+  };
+  return agent;
 }

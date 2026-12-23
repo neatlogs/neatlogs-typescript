@@ -250,11 +250,11 @@ describe('init() edge cases', () => {
       flushInterval: 3,
     });
 
-    expect(OTLPLogExporter).toHaveBeenCalledWith({
+    expect(OTLPLogExporter).toHaveBeenCalledWith(expect.objectContaining({
       url: 'https://custom.neatlogs.com/v1/logs',
       headers: { 'x-api-key': 'test-key' },
       compression: 'gzip',
-    });
+    }));
     expect(BatchLogRecordProcessor).toHaveBeenCalledTimes(1);
     const options = (BatchLogRecordProcessor as any).mock.calls[0][1];
     expect(options.maxExportBatchSize).toBe(25);
