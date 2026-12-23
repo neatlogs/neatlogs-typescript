@@ -40,6 +40,8 @@ import { setMediaCaptureAvailability } from './media.js';
 import { isHttpSpan } from './http-span.js';
 import { captureSpanStarted, captureSpanEnded } from '../dataset/capture-scope.js';
 import { stampReplaySpan } from '../replay/session.js';
+import { codeLocationCaptureEnabled, userCallSite } from './code-location.js';
+import { VCS_DIRTY, type CommitIdentity } from './vcs.js';
 
 const logger = getLogger();
 
@@ -208,11 +210,36 @@ export interface NeatlogsSpanProcessorOptions {
   mediaUploadsAvailable?: boolean;
   mediaUploadsUnavailableReason?: string;
   mediaOwner?: object;
+  commitIdentity?: CommitIdentity;
 }
 
 // ────────────────────────────────────────────────────────
 // NeatlogsSpanProcessor
 // ────────────────────────────────────────────────────────
+
+// trace() records its own call site right after it starts the span.
+const SELF_LOCATED_SCOPES = new Set(['neatlogs.trace']);
+const CODE_LOCATION_KEYS = ['neatlogs.code.file.path', 'code.file.path', 'code.filepath'];
+
+function applyCallSite(span: SdkSpan, scopeName: string): void {
+  try {
+    if (SELF_LOCATED_SCOPES.has(scopeName)) return;
+    const attrs = span.attributes ?? {};
+    if (CODE_LOCATION_KEYS.some((key) => key in attrs)) return;
+    const site = userCallSite();
+    if (site) span.setAttributes(site);
+  } catch {
+    // Source capture is optional.
+  }
+}
+
+function applyVcsDirty(span: SdkSpan, commitIdentity: CommitIdentity | undefined): void {
+  try {
+    if (commitIdentity?.hasChanges(span.resource)) span.setAttribute(VCS_DIRTY, true);
+  } catch {
+    // The flag is optional.
+  }
+}
 
 export class NeatlogsSpanProcessor implements SpanProcessor {
   private readonly debug: boolean;
@@ -223,10 +250,12 @@ export class NeatlogsSpanProcessor implements SpanProcessor {
   private readonly mediaUploadsAvailable: boolean;
   private readonly mediaUploadsUnavailableReason: string;
   private readonly mediaOwner: object | undefined;
+  private readonly commitIdentity: CommitIdentity | undefined;
 
   private perfStats: PerfStats;
   private _retrieversToSuppress: Set<string>;
   private _activeSpans: Map<string, SdkSpan>;
+  private readonly _captureCodeLocation: boolean;
   private _closingReason: string | null;
   private _closed: boolean;
   private _completionEligibleRoots: WeakSet<object>;
@@ -247,6 +276,7 @@ export class NeatlogsSpanProcessor implements SpanProcessor {
     this.mediaUploadsUnavailableReason =
       opts.mediaUploadsUnavailableReason ?? 'telemetry_uploads_disabled';
     this.mediaOwner = opts.mediaOwner;
+    this.commitIdentity = opts.commitIdentity;
 
     this.unifiedProcessor = new UnifiedAttributeProcessor(
       opts.mapper ?? new AttributeMapper(),
@@ -267,6 +297,7 @@ export class NeatlogsSpanProcessor implements SpanProcessor {
       spansExported: 0,
     };
 
+    this._captureCodeLocation = codeLocationCaptureEnabled();
     this._retrieversToSuppress = new Set<string>();
     this._activeSpans = new Map<string, SdkSpan>();
     this._closingReason = null;
@@ -346,6 +377,10 @@ export class NeatlogsSpanProcessor implements SpanProcessor {
         this._markInterrupted(span, this._closingReason);
         span.end();
         return;
+      }
+      if (sdkOwned && !isCompletionMarker) {
+        if (this._captureCodeLocation) applyCallSite(span, scopeName);
+        applyVcsDirty(span, this.commitIdentity);
       }
 
       // Stamp request-scoped identity (identify()) onto ANY root span as a
