@@ -51,8 +51,10 @@ import {
 } from "./span-processor.js";
 import type { MaskFunction } from "../types.js";
 import { __version__ } from "../version.js";
-import { DEFAULT_INGEST_ENDPOINT, exportQueueCapacity } from "../constants.js";
+import { exportQueueCapacity } from "../constants.js";
 import { runByDeadline } from "./deadline.js";
+import { resolveIngestBaseUrl, resolveInitEndpoint } from "./endpoint.js";
+import { otlpLogExporterConfig } from "./otlp-http-options.js";
 import { useCompatibleProtobufWriter } from "./protobuf-runtime.js";
 import {
   DisabledUploadAuthority,
@@ -193,8 +195,8 @@ export class Client {
     addVerificationMarkerResourceAttribute(resourceAttributes);
     const resource = new Resource(resourceAttributes);
 
-    const endpoint = options.endpoint ?? DEFAULT_INGEST_ENDPOINT;
-    const baseUrl = new URL(endpoint).origin;
+    // Explicit endpoint wins, then NEATLOGS_ENDPOINT, then production, as in init().
+    const baseUrl = resolveIngestBaseUrl(resolveInitEndpoint(options.endpoint));
     const uploadAuthority = disableExport
       ? new DisabledUploadAuthority("export_disabled")
       : resolveUploadAuthority(
@@ -229,9 +231,7 @@ export class Client {
     this.completionProcessor = null;
 
     if (!disableExport) {
-      const traceUrl = endpoint.endsWith("/v1/traces")
-        ? endpoint
-        : `${baseUrl}/v1/traces`;
+      const traceUrl = `${baseUrl}/v1/traces`;
       const exporter = new FilteringExporter(
         new ByteLimitedSpanExporter(
           options.spanExporter ??
@@ -273,11 +273,11 @@ export class Client {
       ? [
           new ObservableBatchLogRecordProcessor(
             new MaskingLogExporter(
-              new OTLPLogExporter({
+              new OTLPLogExporter(otlpLogExporterConfig({
                 url: `${baseUrl}/v1/logs`,
                 headers: { "x-api-key": apiKey },
                 compression: CompressionAlgorithm.GZIP,
-              }),
+              })),
               options.mask,
               undefined,
               this.diagnostics,

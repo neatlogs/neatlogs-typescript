@@ -406,6 +406,8 @@ export function decorateSpan<TArgs extends any[], TReturn>(
                 try {
                   const item = await withNeatlogsSpan(span, () =>
                     target.next(...nextArgs),
+                    autoRoot.ctx,
+                    autoRoot.root,
                   );
                   if (item.done) finishStream(streamInterrupted);
                   else recordChunk(item.value);
@@ -423,6 +425,8 @@ export function decorateSpan<TArgs extends any[], TReturn>(
                   const item = target.return
                     ? await withNeatlogsSpan(span, () =>
                         target.return(...returnArgs),
+                        autoRoot.ctx,
+                        autoRoot.root,
                       )
                     : { done: true, value: returnArgs[0] };
                   if (item.done) finishStream(true);
@@ -439,6 +443,8 @@ export function decorateSpan<TArgs extends any[], TReturn>(
                   const item = target.throw
                     ? await withNeatlogsSpan(span, () =>
                         target.throw(...throwArgs),
+                        autoRoot.ctx,
+                        autoRoot.root,
                       )
                     : Promise.reject(throwArgs[0]);
                   if (item.done) finishStream();
@@ -488,6 +494,8 @@ export function decorateSpan<TArgs extends any[], TReturn>(
                         ...args: any[]
                       ) => IteratorResult<unknown>
                     )(...nextArgs),
+                    autoRoot.ctx,
+                    autoRoot.root,
                   );
                   if (item.done) finishStream(streamInterrupted);
                   else recordChunk(item.value);
@@ -509,6 +517,8 @@ export function decorateSpan<TArgs extends any[], TReturn>(
                             ...args: any[]
                           ) => IteratorResult<unknown>
                         )(...returnArgs),
+                        autoRoot.ctx,
+                        autoRoot.root,
                       )
                     : { done: true, value: returnArgs[0] };
                   if (item.done) finishStream(true);
@@ -529,6 +539,8 @@ export function decorateSpan<TArgs extends any[], TReturn>(
                         ...args: any[]
                       ) => IteratorResult<unknown>
                     )(...throwArgs),
+                    autoRoot.ctx,
+                    autoRoot.root,
                   );
                   if (item.done) finishStream(streamInterrupted);
                   else recordChunk(item.value);
@@ -554,6 +566,8 @@ export function decorateSpan<TArgs extends any[], TReturn>(
                 try {
                   const item = await withNeatlogsSpan(span, () =>
                     target.read(...readArgs),
+                    autoRoot.ctx,
+                    autoRoot.root,
                   );
                   if (item.done) finishStream();
                   else recordChunk(item.value);

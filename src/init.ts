@@ -81,6 +81,9 @@ import {
   type UploadAuthorityOption,
 } from "./core/upload-authority.js";
 import type { InitOptions } from "./types.js";
+import { resolveIngestBaseUrl, resolveInitEndpoint } from "./core/endpoint.js";
+import { otlpLogExporterConfig } from "./core/otlp-http-options.js";
+export { resolveIngestBaseUrl, resolveInitEndpoint };
 
 const logger = getLogger();
 
@@ -197,33 +200,6 @@ const INIT_OPTION_KEYS = new Set<keyof InitOptions>([
   "piiSpanTypes",
   "uploadAuthority",
 ]);
-
-/** Explicit `endpoint` wins, then NEATLOGS_ENDPOINT, then the prod default. */
-export function resolveInitEndpoint(endpoint: string | undefined): string {
-  const explicit = (endpoint ?? "").trim();
-  if (explicit) return explicit;
-  const fromEnv = (process.env.NEATLOGS_ENDPOINT ?? "").trim();
-  return fromEnv || DEFAULT_INGEST_ENDPOINT;
-}
-
-/**
- * Parse a resolved ingest endpoint down to its base origin. The endpoint must
- * be a bare base URL or an OTLP traces URL ending in /v1/traces. Any other
- * path would be silently dropped by origin parsing and misroute telemetry, so
- * it is rejected instead (same contract as the python SDK).
- */
-export function resolveIngestBaseUrl(endpoint: string): string {
-  const parsed = new URL(endpoint.trim());
-  const path = parsed.pathname.replace(/\/+$/, "");
-  if (path !== "" && path !== "/v1/traces") {
-    throw new NeatlogsConfigurationError(
-      "INVALID_ENDPOINT",
-      "endpoint",
-      "endpoint must be a base URL or an OTLP traces URL ending in /v1/traces.",
-    );
-  }
-  return parsed.origin;
-}
 
 function validateInitOptions(options: InitOptions): void {
   const raw = options as Record<string, unknown>;
@@ -728,11 +704,11 @@ async function _performInit(
       const logsEndpoint = endpoint.endsWith("/v1/logs")
         ? endpoint
         : `${baseUrl}/v1/logs`;
-      const otlpLogExporter = new OTLPLogExporter({
+      const otlpLogExporter = new OTLPLogExporter(otlpLogExporterConfig({
         url: logsEndpoint,
         headers: resolvedKey ? { "x-api-key": resolvedKey } : undefined,
         compression: CompressionAlgorithm.GZIP,
-      });
+      }));
       const batchSize = options.batchSize ?? 100;
       logRecordProcessors.push(
         new ObservableBatchLogRecordProcessor(

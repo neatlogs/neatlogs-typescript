@@ -21,6 +21,10 @@ describe('resolveIngestBaseUrl', () => {
     );
   });
 
+  it('keeps a collector prefix, so every signal goes to the same collector', () => {
+    expect(resolveIngestBaseUrl('https://collector.example.com:4318/otel/v1/traces')).toBe('https://collector.example.com:4318/otel');
+  });
+
   it('throws on an endpoint with any other path instead of silently dropping it', () => {
     expect(() => resolveIngestBaseUrl('http://host/proxy')).toThrow(NeatlogsConfigurationError);
     expect(() => resolveIngestBaseUrl('http://host/proxy/sub')).toThrow(NeatlogsConfigurationError);
@@ -35,7 +39,12 @@ describe('resolveIngestBaseUrl', () => {
     }
   });
 
-  it('still throws on a malformed endpoint', () => {
-    expect(() => resolveIngestBaseUrl('not a url')).toThrow();
+  it('names the working addresses when the endpoint is malformed', () => {
+    for (const endpoint of ['not a url', 'ingest.neatlogs.com', 'ftp://ingest.neatlogs.com']) {
+      expect(() => resolveIngestBaseUrl(endpoint)).toThrow(NeatlogsConfigurationError);
+      expect(() => resolveIngestBaseUrl(endpoint)).toThrow(
+        /https:\/\/ingest\.neatlogs\.com \(US\) or https:\/\/eu\.ingest\.neatlogs\.com \(EU\)/,
+      );
+    }
   });
 });

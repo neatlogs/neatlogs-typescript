@@ -13,6 +13,7 @@ import {
 
 import {
   trace,
+  setTraceInput,
   setTraceOutput,
   _setSessionConfig,
   getSessionConfig,
@@ -213,6 +214,24 @@ describe('trace()', () => {
     expect(root?.attributes['neatlogs.trace.output']).toBe('{"answer":42}');
     expect(root?.attributes['neatlogs.session.id']).toBe('session-1');
     expect(tool?.attributes['neatlogs.session.id']).toBeUndefined();
+  });
+
+  it('declares the trace input on the workflow root from a nested span', async () => {
+    await trace({ name: 'turn', kind: 'WORKFLOW' }, async () => {
+      await trace({ name: 'step', kind: 'CHAIN' }, async () => {
+        setTraceInput({ message: 'how long is delivery?' });
+      });
+    });
+
+    const spans = exporter.getFinishedSpans();
+    const root = spans.find((span) => span.name === 'turn');
+    const step = spans.find((span) => span.name === 'step');
+    expect(root?.attributes['neatlogs.input.value']).toBe('{"message":"how long is delivery?"}');
+    expect(step?.attributes['neatlogs.input.value']).toBeUndefined();
+  });
+
+  it('ignores setTraceInput outside a trace', () => {
+    expect(() => setTraceInput('nothing to attach to')).not.toThrow();
   });
 
   it('keeps a standalone LLM as the parentless root', async () => {

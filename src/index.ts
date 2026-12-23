@@ -49,7 +49,7 @@ export {
 
 // Instrumentation
 export { span, Span } from "./decorators/index.js";
-export { trace, setTraceOutput } from "./core/context.js";
+export { trace, setTraceInput, setTraceOutput } from "./core/context.js";
 export { log } from "./core/log.js";
 
 // Request-scoped session & end-user identity (per-request, not process-global).
