@@ -39,12 +39,14 @@ const PRIVATE_SPAN_STORAGE_KEY = Symbol.for(
 const PRIVATE_PROVIDER_STATE_KEY = Symbol.for(
   'neatlogs.private_provider_state',
 );
+const CALLBACK_ROOT_LOOKUPS_KEY = Symbol.for('neatlogs.callback_root_lookups');
 interface PrivateProviderState {
   provider: TracerProvider | null;
 }
 type NeatlogsGlobal = typeof globalThis & {
   [PRIVATE_SPAN_STORAGE_KEY]?: AsyncLocalStorage<Context>;
   [PRIVATE_PROVIDER_STATE_KEY]?: PrivateProviderState;
+  [CALLBACK_ROOT_LOOKUPS_KEY]?: Set<() => Span | undefined>;
 };
 const neatlogsGlobal = globalThis as NeatlogsGlobal;
 // Stores the full Neatlogs Context (parent span PLUS any threaded values such as
@@ -202,7 +204,10 @@ export function getNeatlogsRootSpan(): Span | undefined {
     | undefined;
 }
 
-const callbackRootLookups = new Set<() => Span | undefined>();
+// Shared across bundles: a handler from `neatlogs/langchain` must be found by setTraceInput() from `neatlogs`.
+const callbackRootLookups =
+  neatlogsGlobal[CALLBACK_ROOT_LOOKUPS_KEY] ??
+  (neatlogsGlobal[CALLBACK_ROOT_LOOKUPS_KEY] = new Set<() => Span | undefined>());
 
 /** @internal Lets a callback integration name the trace root of the code running now. */
 export function registerCallbackRootLookup(lookup: () => Span | undefined): void {

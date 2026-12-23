@@ -1,4 +1,5 @@
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { NodeTracerProvider } from '@opentelemetry/sdk-trace-node';
 import { InMemorySpanExporter, SimpleSpanProcessor } from '@opentelemetry/sdk-trace-base';
 import { Annotation, END, START, StateGraph } from '@langchain/langgraph';
@@ -6,6 +7,7 @@ import { setTraceInput, setTraceOutput } from '../../src/core/context.js';
 import { _setNeatlogsProvider } from '../../src/core/provider.js';
 import { span } from '../../src/decorators/index.js';
 import { langchainHandler } from '../../src/langchain.js';
+import { openaiAgentsProcessor } from '../../src/openai-agents.js';
 
 const exporter = new InMemorySpanExporter();
 const provider = new NodeTracerProvider();
@@ -72,5 +74,44 @@ describe('trace input and output reach the root', () => {
     for (const text of ['one', 'two']) {
       expect(found.find((item) => item.input.includes(text))?.output).toContain(`re: ${text}`);
     }
+  });
+
+  // What @openai/agents does around a run: one shared storage holds the running trace.
+  const AGENTS_STORAGE = Symbol.for('openai.agents.core.asyncLocalStorage');
+  async function agentRun(processor: any, traceId: string, tool: () => void | Promise<void>) {
+    const storage = ((globalThis as any)[AGENTS_STORAGE] ??= new AsyncLocalStorage());
+    const current = { traceId, name: 'Agent workflow' };
+    await storage.run({ trace: current, active: true }, async () => {
+      processor.onTraceStart(current);
+      processor.onSpanStart({ spanId: `${traceId}-tool`, traceId, spanData: { type: 'function', name: 'lookup' } });
+      await tool();
+      processor.onSpanEnd({ spanId: `${traceId}-tool`, traceId, spanData: { type: 'function', name: 'lookup' } });
+      processor.onTraceEnd(current);
+      setTraceInput('after the trace ended');
+    });
+  }
+
+  it('from an OpenAI Agents tool, for each concurrent run', async () => {
+    const processor = openaiAgentsProcessor();
+    await Promise.all(['one', 'two'].map((text) => agentRun(processor, `trace_${text}`, async () => {
+      setTraceInput(text);
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      setTraceOutput(`re: ${text}`);
+    })));
+    setTraceInput('after the runs');
+
+    const found = carriers();
+    expect(found.map((item) => item.root)).toEqual([true, true]);
+    for (const text of ['one', 'two']) {
+      expect(found.find((item) => item.input.includes(text))?.output).toContain(`re: ${text}`);
+    }
+  });
+
+  it('when the entry points are separate bundles, as in the published package', async () => {
+    vi.resetModules();
+    const { setTraceInput: fromOtherBundle } = await import('../../src/core/context.js');
+    expect(fromOtherBundle).not.toBe(setTraceInput);
+    await agentRun(openaiAgentsProcessor(), 'trace_bundles', () => fromOtherBundle('question'));
+    expect(carriers()).toEqual([{ root: true, input: expect.stringContaining('question'), output: 'undefined' }]);
   });
 });
