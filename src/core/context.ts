@@ -21,10 +21,14 @@ import {
   SpanStatusCode,
   type Span,
 } from '@opentelemetry/api';
-import { homedir } from 'node:os';
-import { isAbsolute, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { PromptContext, UserPromptContext, PromptTemplate, UserPromptTemplate } from '../prompt/template.js';
+import {
+  FILE_PATH,
+  FILE_REVISION,
+  codeLocationCaptureEnabled,
+  sourceFileAttributes,
+} from './code-location.js';
 import { registerMask } from './mask.js';
 import { applyEndUserAttributes } from './end-user.js';
 import { applySessionAttributes } from './session.js';
@@ -124,7 +128,8 @@ function assertNoHttpSpanKind(
 // Helpers
 // ---------------------------------------------------------------------------
 
-function captureTraceCodeLocation(): Record<string, string | number> {
+function captureTraceCodeLocation(): Record<string, string | number | undefined> {
+  if (!codeLocationCaptureEnabled()) return {};
   // Limit the stack to frames above the public API. A host can customize
   // Error.prepareStackTrace, so source capture must remain best-effort.
   try {
@@ -136,12 +141,8 @@ function captureTraceCodeLocation(): Record<string, string | number> {
 
     const [, functionName, location, line] = source;
     const filename = location.startsWith('file:') ? fileURLToPath(location) : location;
-    const fromHome = relative(homedir(), filename);
-    const file = fromHome && fromHome !== '..' && !fromHome.startsWith('..' + sep) && !isAbsolute(fromHome)
-      ? fromHome : filename;
-    const path = file.split(sep).join('/');
     return {
-      'neatlogs.code.file.path': path,
+      ...sourceFileAttributes(filename),
       'neatlogs.code.line.number': Number(line),
       ...(functionName ? { 'neatlogs.code.function.name': functionName } : {}),
     };
@@ -427,12 +428,14 @@ export async function trace<T>(
     }
   }
   // Caller attributes take priority when the span's attribute budget is limited.
-  for (const [key, value] of Object.entries(captureTraceCodeLocation())) {
+  const location = captureTraceCodeLocation();
+  if (FILE_PATH in extraAttributes || 'code.file.path' in extraAttributes) delete location[FILE_REVISION];
+  for (const [key, value] of Object.entries(location)) {
     if (!(key in extraAttributes)) {
       extraAttributes[key] = value;
     }
   }
-  const sourceFile = extraAttributes['neatlogs.code.file.path'];
+  const sourceFile = extraAttributes[FILE_PATH];
   if (!('neatlogs.code.namespace' in extraAttributes) && typeof sourceFile === 'string' && sourceFile) {
     extraAttributes['neatlogs.code.namespace'] = sourceFile.replace(/\.[^./\\]+$/, '');
   }

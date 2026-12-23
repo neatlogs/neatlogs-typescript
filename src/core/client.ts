@@ -38,7 +38,13 @@ import {
 } from "./observable-batch-processors.js";
 import { getLogger } from "./logger.js";
 import { runWithFreshNeatlogsContext } from "./provider.js";
-import { addVerificationMarkerResourceAttribute } from "./resource.js";
+import {
+  addReleaseResourceAttributes,
+  addVerificationMarkerResourceAttribute,
+  resolveRelease,
+} from "./resource.js";
+import { applicationSourceFile } from "./code-location.js";
+import { CommitIdentity } from "./vcs.js";
 import {
   CompletionMarkerSpanProcessor,
   NeatlogsSpanProcessor,
@@ -61,6 +67,8 @@ export interface ClientOptions {
   workflowName: string;
   endpoint?: string;
   tags?: string[];
+  /** Deployed version, ideally the full git commit SHA. Falls back to NEATLOGS_RELEASE. */
+  release?: string;
   captureLogs?: boolean;
   batchSize?: number;
   /** Maximum encoded OTLP byte budget per span export request. Defaults to 4 MiB. */
@@ -171,12 +179,17 @@ export class Client {
     this.workflowName = workflowName;
     const resourceAttributes: Record<string, string | number | boolean> = {
       [ATTR_SERVICE_NAME]: workflowName,
-      "service.version": __version__,
+      "neatlogs.sdk.version": __version__,
       "neatlogs.workflow_name": workflowName,
     };
     if (options.tags?.length) {
       resourceAttributes["neatlogs.tags"] = options.tags.join(",");
     }
+    const commitIdentity = new CommitIdentity({
+      release: resolveRelease(options.release),
+      sourceFile: applicationSourceFile(),
+    });
+    addReleaseResourceAttributes(resourceAttributes, options.release, commitIdentity);
     addVerificationMarkerResourceAttribute(resourceAttributes);
     const resource = new Resource(resourceAttributes);
 
@@ -210,6 +223,7 @@ export class Client {
       mediaUploadsAvailable: uploadAuthority.available,
       mediaUploadsUnavailableReason: uploadAuthority.unavailableReason,
       mediaOwner: this,
+      commitIdentity,
     });
     this.tracerProvider.addSpanProcessor(this.spanProcessor);
     this.completionProcessor = null;
@@ -232,6 +246,8 @@ export class Client {
         ),
         this.diagnostics,
         uploadAuthority,
+        undefined,
+        commitIdentity,
       );
       const batchSize = options.batchSize ?? 100;
       this.tracerProvider.addSpanProcessor(
