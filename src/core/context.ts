@@ -15,9 +15,7 @@
 
 import {
   trace as otelTrace,
-  context as otelContext,
   createContextKey,
-  ROOT_CONTEXT,
   SpanStatusCode,
   type Span,
 } from '@opentelemetry/api';
@@ -32,7 +30,7 @@ import {
 import { registerMask } from './mask.js';
 import { applyEndUserAttributes } from './end-user.js';
 import { applySessionAttributes } from './session.js';
-import { currentSessionId } from './identity.js';
+import { currentSessionId, normalizeSessionId } from './identity.js';
 import { captureMedia } from './media.js';
 import { bindSpanToAutoRoot, maybeOpenAutoRoot } from './auto-root.js';
 import { NeatlogsConfigurationError } from '../errors.js';
@@ -46,6 +44,7 @@ import {
   getNeatlogsParentContext,
   getNeatlogsRootSpan,
   getNeatlogsTracer,
+  isValidNeatlogsSpan,
   withNeatlogsSpan,
 } from './provider.js';
 
@@ -241,7 +240,11 @@ export function _finalizePromptCapture(
  */
 export function setTraceOutput(value: unknown): void {
   try {
-    const span = getNeatlogsRootSpan() ?? getActiveNeatlogsSpan();
+    const root = getNeatlogsRootSpan();
+    const active = getActiveNeatlogsSpan();
+    const span =
+      (isValidNeatlogsSpan(root) ? root : undefined) ??
+      (isValidNeatlogsSpan(active) ? active : undefined);
     if (!span) return;
     const captured = captureMedia(
       span,
@@ -321,23 +324,26 @@ export async function trace<T>(
 
   // Per-call sessionId wins, else the request-scoped identify() context.
   // Session identity is NOT process-global — init() never sets it.
-  const trimmedSessionIdOption =
-    typeof sessionIdOption === 'string' ? sessionIdOption.trim() || undefined : undefined;
-  const rawStoreSessionId = currentSessionId();
-  const trimmedStoreSessionId =
-    typeof rawStoreSessionId === 'string' ? rawStoreSessionId.trim() || undefined : undefined;
+  const trimmedSessionIdOption = normalizeSessionId(sessionIdOption);
+  const trimmedStoreSessionId = normalizeSessionId(currentSessionId());
   const sessionId = trimmedSessionIdOption ?? trimmedStoreSessionId;
 
   // Determine whether we are inside an existing trace. Delayed work can retain
   // an already-ended intermediate span in AsyncLocalStorage. Prefer a live root
   // when one is available; if the root reference is unavailable, preserve the
   // ended parent context so the delayed span keeps the original trace id instead
-  // of incorrectly opening a new standalone trace.
-  const currentSpan = getActiveNeatlogsSpan();
-  const rootSpan = getNeatlogsRootSpan();
+  // of incorrectly opening a new standalone trace. Spans carrying
+  // INVALID_SPAN_CONTEXT (e.g. wrapSpanContext(INVALID_SPAN_CONTEXT) or
+  // preInitTracer spans) are treated as absent so fresh traces start cleanly.
+  const rawCurrentSpan = getActiveNeatlogsSpan();
+  const rawRootSpan = getNeatlogsRootSpan();
+  const currentSpan = isValidNeatlogsSpan(rawCurrentSpan) ? rawCurrentSpan : undefined;
+  const rootSpan = isValidNeatlogsSpan(rawRootSpan) ? rawRootSpan : undefined;
   const currentSpanIsRecording = currentSpan?.isRecording() === true;
   const rootSpanIsRecording = rootSpan?.isRecording() === true;
-  const shouldFallbackToRoot = !currentSpanIsRecording && rootSpanIsRecording;
+  const shouldFallbackToRoot =
+    (!currentSpanIsRecording && rootSpanIsRecording) ||
+    (currentSpan === undefined && rootSpan !== undefined);
   const hasInheritedTraceContext =
     currentSpan !== undefined || rootSpan !== undefined;
   const shouldCreateRootTrace =
@@ -396,6 +402,8 @@ export async function trace<T>(
   let ctx = getNeatlogsActiveContext();
   if (shouldFallbackToRoot) {
     ctx = otelTrace.setSpan(ctx, rootSpan!);
+  } else if (rawCurrentSpan !== undefined && currentSpan === undefined) {
+    ctx = otelTrace.deleteSpan(ctx);
   }
 
   const variablesJson = promptVariables ? JSON.stringify(promptVariables) : undefined;
@@ -525,7 +533,7 @@ export async function trace<T>(
   };
 
   const parentContext = shouldCreateRootTrace
-    ? ROOT_CONTEXT
+    ? otelTrace.deleteSpan(ctx)
     : getNeatlogsParentContext(ctx);
   // Seed the span kind at CREATION, not just in the callback: the span processor
   // classifies LLM spans in onStart() (which fires from startSpan, before the

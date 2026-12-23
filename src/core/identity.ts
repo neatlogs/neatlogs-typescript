@@ -91,6 +91,22 @@ export function currentEndUserMetadata(): Record<string, any> | undefined {
 }
 
 /**
+ * Normalize a session identifier from string or finite numeric untyped-JS input.
+ * Returns a trimmed non-empty string, or undefined for empty/whitespace/invalid values.
+ * @internal
+ */
+export function normalizeSessionId(value: unknown): string | undefined {
+  if (typeof value === 'string') {
+    const cleaned = value.trim();
+    return cleaned || undefined;
+  }
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    return String(value);
+  }
+  return undefined;
+}
+
+/**
  * Bind session / end-user identity for the duration of `fn`.
  *
  * Only defined fields are set, so a nested `identify()` overrides one field
@@ -111,16 +127,28 @@ export function currentEndUserMetadata(): Record<string, any> | undefined {
 export function identify<T>(opts: IdentifyOptions, fn: () => T): T {
   const prev = _storage.getStore();
   const next: IdentityStore = { ...(prev ?? {}) };
-  if (opts.sessionId !== undefined) next.sessionId = opts.sessionId;
+  const prevSessionId = normalizeSessionId(prev?.sessionId);
+  const nextSessionId = normalizeSessionId(opts.sessionId);
+  if (nextSessionId !== undefined) {
+    next.sessionId = nextSessionId;
+  }
   if (opts.sessionName !== undefined) {
     next.sessionName = opts.sessionName;
-  } else if (opts.sessionId !== undefined && opts.sessionId !== prev?.sessionId) {
+  } else if (nextSessionId !== undefined && nextSessionId !== prevSessionId) {
     delete next.sessionName;
   }
   if (opts.parentSessionId !== undefined) next.parentSessionId = opts.parentSessionId;
   if (opts.sessionFeatureName !== undefined) next.sessionFeatureName = opts.sessionFeatureName;
   if (opts.sessionEntryPoint !== undefined) next.sessionEntryPoint = opts.sessionEntryPoint;
-  if (opts.endUserId !== undefined) next.endUserId = opts.endUserId;
+  if (opts.endUserId !== undefined) {
+    if (typeof opts.endUserId === 'number') {
+      if (Number.isFinite(opts.endUserId)) {
+        next.endUserId = String(opts.endUserId);
+      }
+    } else {
+      next.endUserId = opts.endUserId;
+    }
+  }
   if (opts.endUserMetadata !== undefined) next.endUserMetadata = opts.endUserMetadata;
   return _storage.run(next, fn);
 }

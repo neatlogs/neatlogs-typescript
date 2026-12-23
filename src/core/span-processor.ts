@@ -250,6 +250,30 @@ function applyVcsDirty(span: SdkSpan, commitIdentity: CommitIdentity | undefined
   }
 }
 
+function cloneResourceAttributes(attrs: Record<string, any>): Record<string, any> {
+  const copy: Record<string, any> = {};
+  for (const [key, value] of Object.entries(attrs)) {
+    copy[key] = Array.isArray(value) ? [...value] : value;
+  }
+  return copy;
+}
+
+function extractPostMaskResourceAttributes(
+  resolvedMasked: Record<string, any>,
+): Record<string, any> {
+  const rawResource = resolvedMasked.resource;
+  if (!rawResource || typeof rawResource !== 'object' || Array.isArray(rawResource)) {
+    return {};
+  }
+  if ('attributes' in rawResource) {
+    const nested = rawResource.attributes;
+    return nested && typeof nested === 'object' && !Array.isArray(nested)
+      ? cloneResourceAttributes(nested)
+      : {};
+  }
+  return cloneResourceAttributes(rawResource);
+}
+
 export class NeatlogsSpanProcessor implements SpanProcessor {
   private readonly debug: boolean;
   private readonly mask: MaskFunction | undefined;
@@ -269,6 +293,7 @@ export class NeatlogsSpanProcessor implements SpanProcessor {
   private _closed: boolean;
   private _completionEligibleRoots: WeakSet<object>;
   private _resolvedMaskedSpanData: WeakMap<object, Record<string, any>>;
+  private _preMaskedMarkerResources: WeakMap<object, Record<string, any> | undefined>;
   private _pendingMasks: Set<Promise<unknown>>;
 
   // File logging
@@ -314,6 +339,7 @@ export class NeatlogsSpanProcessor implements SpanProcessor {
     this._closed = false;
     this._completionEligibleRoots = new WeakSet<object>();
     this._resolvedMaskedSpanData = new WeakMap<object, Record<string, any>>();
+    this._preMaskedMarkerResources = new WeakMap<object, Record<string, any> | undefined>();
     this._pendingMasks = new Set<Promise<unknown>>();
   }
 
@@ -400,7 +426,7 @@ export class NeatlogsSpanProcessor implements SpanProcessor {
       // identify() reach FRAMEWORK roots (openai-agents/strands/pi-agent) that
       // open their own root without stamping identity. No-ops when identify() is
       // inactive; child spans are skipped.
-      if (!span.parentSpanId) {
+      if (!isCompletionMarker && !span.parentSpanId) {
         applySessionAttributes(span, undefined, true);
         applyEndUserAttributes(span, undefined, undefined, true);
       }
@@ -493,12 +519,30 @@ export class NeatlogsSpanProcessor implements SpanProcessor {
     // before logging, normalization, root I/O backfill, masking, or markers.
     if (isHttpSpan(span)) return;
 
-    // Completion markers skip normalization but still cross the same global
-    // masking boundary: they carry root identity and metadata.
+    // Completion markers skip normalization. Markers emitted from an already-
+    // resolved root mask carry single-masked identity and post-mask resource
+    // attributes directly, avoiding double-masking or global-vs-per-call mask
+    // mismatches. External/untracked markers still cross this.mask as fallback.
     if (span.name === 'neatlogs.trace.complete') {
       const markerData = spanToDict(span, { includeScope: true });
-      markerData.resource = { attributes: markerData.resource };
-      const maskResult = scheduleMask(span as object, markerData, this.mask ?? null);
+      const isPreMasked = this._preMaskedMarkerResources.has(span as object);
+      if (isPreMasked) {
+        const postMaskResourceAttrs = this._preMaskedMarkerResources.get(span as object);
+        this._preMaskedMarkerResources.delete(span as object);
+        markerData.resource = {
+          attributes:
+            postMaskResourceAttrs !== undefined
+              ? cloneResourceAttributes(postMaskResourceAttrs)
+              : markerData.resource,
+        };
+      } else {
+        markerData.resource = { attributes: markerData.resource };
+      }
+      const maskResult = scheduleMask(
+        span as object,
+        markerData,
+        isPreMasked ? null : (this.mask ?? null),
+      );
       const pending = maskResult.finally(() => {
         this._pendingMasks.delete(pending);
       });
@@ -892,15 +936,16 @@ export class NeatlogsSpanProcessor implements SpanProcessor {
         }
       }
 
-      // Copy resource tags from the resolved post-mask resource when available.
-      const tagSource: Record<string, unknown> =
+      // Copy resource tags from the resolved post-mask resource when available,
+      // and record the post-mask resource so onEnd() exports the exact already-
+      // masked marker without re-invoking this.mask.
+      const postMaskResourceAttrs =
         resolvedMasked !== undefined
-          ? resolvedMasked.resource?.attributes &&
-            typeof resolvedMasked.resource.attributes === 'object'
-            ? (resolvedMasked.resource.attributes as Record<string, unknown>)
-            : resolvedMasked.resource && typeof resolvedMasked.resource === 'object'
-              ? (resolvedMasked.resource as Record<string, unknown>)
-              : {}
+          ? extractPostMaskResourceAttributes(resolvedMasked)
+          : undefined;
+      const tagSource: Record<string, unknown> =
+        postMaskResourceAttrs !== undefined
+          ? postMaskResourceAttrs
           : hasScheduledMask
             ? {}
             : resourceAttrs;
@@ -915,6 +960,10 @@ export class NeatlogsSpanProcessor implements SpanProcessor {
         } else if (tags.every((item): item is boolean => typeof item === 'boolean')) {
           marker.setAttribute('neatlogs.tags', [...tags]);
         }
+      }
+
+      if (resolvedMasked !== undefined) {
+        this._preMaskedMarkerResources.set(marker as object, postMaskResourceAttrs);
       }
 
       marker.end();

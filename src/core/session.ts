@@ -24,6 +24,7 @@ import {
   currentSessionFeatureName,
   currentSessionId,
   currentSessionName,
+  normalizeSessionId,
 } from './identity.js';
 
 const logger = getLogger();
@@ -330,8 +331,8 @@ export function applySessionAttributes(
     return;
   }
 
-  const perCallSessionId = cleanOptionalString(sessionId);
-  const storeSessionId = cleanOptionalString(currentSessionId());
+  const perCallSessionId = normalizeSessionId(sessionId);
+  const storeSessionId = normalizeSessionId(currentSessionId());
   const resolvedSessionId = perCallSessionId ?? storeSessionId;
   if (resolvedSessionId) {
     setAttributeFailOpen(span, SESSION_ID_KEY, resolvedSessionId);
