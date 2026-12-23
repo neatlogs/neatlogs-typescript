@@ -11,7 +11,7 @@
 
 import { trace, SpanStatusCode, type Span, type Context } from '@opentelemetry/api';
 import { maybeOpenAutoRoot, endAutoRoot } from './core/auto-root.js';
-import { getNeatlogsTracer, getNeatlogsBaseContext, registerCallbackRootLookup } from './core/provider.js';
+import { getNeatlogsTracer, getNeatlogsBaseContext, registerCallbackRootLookup, claimCallbackRoot } from './core/provider.js';
 import { captureMedia } from './core/media.js';
 import { markCancelled, recordFailure } from './core/span-outcome.js';
 import { DEFAULT_MAX_STREAM_CAPTURE_BYTES, utf8ByteLength } from './constants.js';
@@ -100,7 +100,10 @@ class NeatlogsCallbackHandler {
 
   private _open(parentRunId: string | undefined, runId: string, span: Span): void {
     this._spans.set(runId, span);
-    this._roots.set(runId, (parentRunId && this._roots.get(parentRunId)) || this._autoRoots.get(runId) || span);
+    const parentRoot = parentRunId ? this._roots.get(parentRunId) : undefined;
+    const root = parentRoot ?? this._autoRoots.get(runId) ?? span;
+    if (!parentRoot) claimCallbackRoot(root);
+    this._roots.set(runId, root);
   }
 
   private _endAutoRoot(runId: string): void {

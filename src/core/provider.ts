@@ -40,6 +40,7 @@ const PRIVATE_PROVIDER_STATE_KEY = Symbol.for(
   'neatlogs.private_provider_state',
 );
 const CALLBACK_ROOT_LOOKUPS_KEY = Symbol.for('neatlogs.callback_root_lookups');
+const CALLBACK_ROOT_OWNERS_KEY = Symbol.for('neatlogs.callback_root_owners');
 interface PrivateProviderState {
   provider: TracerProvider | null;
 }
@@ -47,6 +48,7 @@ type NeatlogsGlobal = typeof globalThis & {
   [PRIVATE_SPAN_STORAGE_KEY]?: AsyncLocalStorage<Context>;
   [PRIVATE_PROVIDER_STATE_KEY]?: PrivateProviderState;
   [CALLBACK_ROOT_LOOKUPS_KEY]?: Set<() => Span | undefined>;
+  [CALLBACK_ROOT_OWNERS_KEY]?: WeakMap<Span, TracerProvider | null>;
 };
 const neatlogsGlobal = globalThis as NeatlogsGlobal;
 // Stores the full Neatlogs Context (parent span PLUS any threaded values such as
@@ -209,18 +211,35 @@ const callbackRootLookups =
   neatlogsGlobal[CALLBACK_ROOT_LOOKUPS_KEY] ??
   (neatlogsGlobal[CALLBACK_ROOT_LOOKUPS_KEY] = new Set<() => Span | undefined>());
 
+// The provider each callback root was recorded with.
+const callbackRootOwners =
+  neatlogsGlobal[CALLBACK_ROOT_OWNERS_KEY] ??
+  (neatlogsGlobal[CALLBACK_ROOT_OWNERS_KEY] = new WeakMap<Span, TracerProvider | null>());
+
 /** @internal Lets a callback integration name the trace root of the code running now. */
 export function registerCallbackRootLookup(lookup: () => Span | undefined): void {
   callbackRootLookups.add(lookup);
 }
 
-/** The root of the current trace, whether a span API or a callback handler opened it. */
+/** @internal Call when a callback integration opens a trace root, while its Client is still active. */
+export function claimCallbackRoot(span: Span): void {
+  callbackRootOwners.set(span, getNeatlogsProvider());
+}
+
+/**
+ * The live root of the current trace, whether a span API or a callback handler opened it.
+ *
+ * A framework's own context outlives `Client.activate()`, so a callback root counts only when the
+ * active Client (or `init()`) recorded it: another project's trace must never receive this value.
+ */
 export function getCurrentTraceRoot(): Span | undefined {
   const root = getNeatlogsRootSpan() ?? getActiveNeatlogsSpan();
-  if (root) return root;
+  // A parent from another service is not recording here; this service's own root may be a callback's.
+  if (root?.isRecording()) return root;
+  const owner = getNeatlogsProvider();
   for (const lookup of callbackRootLookups) {
     const found = lookup();
-    if (found) return found;
+    if (found?.isRecording() && callbackRootOwners.get(found) === owner) return found;
   }
   return undefined;
 }

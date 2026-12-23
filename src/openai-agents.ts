@@ -10,7 +10,7 @@
  */
 
 import { trace, SpanStatusCode, type Span } from '@opentelemetry/api';
-import { getNeatlogsTracer, getNeatlogsBaseContext, registerCallbackRootLookup } from './core/provider.js';
+import { getNeatlogsTracer, getNeatlogsBaseContext, claimCallbackRoot, registerCallbackRootLookup } from './core/provider.js';
 import { captureMedia } from './core/media.js';
 import { recordFailure } from './core/span-outcome.js';
 
@@ -72,6 +72,7 @@ class NeatlogsTraceProcessor {
     const key = String(traceId ?? `trace_${Date.now()}`);
     this._spans.set(key, span);
     openRoots.set(key, span);
+    claimCallbackRoot(span);
     this._startTimes.set(key, Date.now());
   }
 

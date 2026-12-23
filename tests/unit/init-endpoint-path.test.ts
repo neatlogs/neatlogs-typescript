@@ -21,6 +21,10 @@ describe('resolveIngestBaseUrl', () => {
     );
   });
 
+  it('keeps a collector prefix, so every signal goes to the same collector', () => {
+    expect(resolveIngestBaseUrl('https://collector.example.com:4318/otel/v1/traces')).toBe('https://collector.example.com:4318/otel');
+  });
+
   it('throws on an endpoint with any other path instead of silently dropping it', () => {
     expect(() => resolveIngestBaseUrl('http://host/proxy')).toThrow(NeatlogsConfigurationError);
     expect(() => resolveIngestBaseUrl('http://host/proxy/sub')).toThrow(NeatlogsConfigurationError);

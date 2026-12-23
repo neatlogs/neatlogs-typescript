@@ -1,10 +1,12 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { trace as otelTrace, TraceFlags } from '@opentelemetry/api';
 import { NodeTracerProvider } from '@opentelemetry/sdk-trace-node';
 import { InMemorySpanExporter, SimpleSpanProcessor } from '@opentelemetry/sdk-trace-base';
 import { Annotation, END, START, StateGraph } from '@langchain/langgraph';
 import { setTraceInput, setTraceOutput } from '../../src/core/context.js';
-import { _setNeatlogsProvider } from '../../src/core/provider.js';
+import { Client } from '../../src/core/client.js';
+import { _setNeatlogsProvider, withNeatlogsRemoteParent } from '../../src/core/provider.js';
 import { span } from '../../src/decorators/index.js';
 import { langchainHandler } from '../../src/langchain.js';
 import { openaiAgentsProcessor } from '../../src/openai-agents.js';
@@ -113,5 +115,49 @@ describe('trace input and output reach the root', () => {
     expect(fromOtherBundle).not.toBe(setTraceInput);
     await agentRun(openaiAgentsProcessor(), 'trace_bundles', () => fromOtherBundle('question'));
     expect(carriers()).toEqual([{ root: true, input: expect.stringContaining('question'), output: 'undefined' }]);
+  });
+
+  const declared = (spans: InMemorySpanExporter) =>
+    spans.getFinishedSpans().map((s) => s.attributes['neatlogs.input.value']).filter((value) => value !== undefined);
+  const privateClient = (name: string) => {
+    const spans = new InMemorySpanExporter();
+    return { spans, client: new Client({ apiKey: 'test-key', workflowName: name, spanExporter: spans }) };
+  };
+  const State = Annotation.Root({ text: Annotation<string>() });
+  const graphCalling = (inNode: () => void) => new StateGraph(State)
+    .addNode('reply', async (state: typeof State.State) => { inNode(); return state; })
+    .addEdge(START, 'reply').addEdge('reply', END).compile();
+
+  it.each(['LangGraph', 'OpenAI Agents'])('never from another Client activated inside a %s run', async (framework) => {
+    const a = privateClient('client-a');
+    const b = privateClient('client-b');
+    const inside = () => {
+      setTraceInput('for client a');
+      b.client.activate(() => setTraceInput('for client b, which has no trace here'));
+    };
+    try {
+      await a.client.activate(async () => {
+        if (framework === 'LangGraph') await graphCalling(inside).invoke({ text: 'x' }, { callbacks: [langchainHandler()] });
+        else await agentRun(openaiAgentsProcessor(), 'trace_clients', inside);
+      });
+      await Promise.all([a.client.flush(), b.client.flush()]);
+      expect(declared(a.spans)).toEqual([expect.stringContaining('for client a')]);
+      expect(declared(b.spans)).toEqual([]);
+    } finally {
+      await Promise.all([a.client.shutdown(), b.client.shutdown()]);
+    }
+  });
+
+  it.each(['LangGraph', 'OpenAI Agents'])('on this service\'s own %s root when the caller is another service', async (framework) => {
+    const caller = otelTrace.wrapSpanContext({
+      traceId: '0af7651916cd43dd8448eb211c80319c', spanId: 'b7ad6b7169203331', traceFlags: TraceFlags.SAMPLED, isRemote: true,
+    });
+    const inside = () => setTraceInput('question');
+    await withNeatlogsRemoteParent(caller, async () => {
+      if (framework === 'LangGraph') await graphCalling(inside).invoke({ text: 'x' }, { callbacks: [langchainHandler()] });
+      else await agentRun(openaiAgentsProcessor(), 'trace_remote', inside);
+    });
+    const stamped = exporter.getFinishedSpans().filter((s) => 'neatlogs.input.value' in s.attributes);
+    expect(stamped.map((s) => s.parentSpanId)).toEqual(['b7ad6b7169203331']);
   });
 });

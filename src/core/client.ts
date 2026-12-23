@@ -48,6 +48,7 @@ import { __version__ } from "../version.js";
 import { exportQueueCapacity } from "../constants.js";
 import { runByDeadline } from "./deadline.js";
 import { resolveIngestBaseUrl, resolveInitEndpoint } from "./endpoint.js";
+import { logHeaders } from "./otlp-http-options.js";
 import { useCompatibleProtobufWriter } from "./protobuf-runtime.js";
 import {
   DisabledUploadAuthority,
@@ -258,7 +259,7 @@ export class Client {
             new MaskingLogExporter(
               new OTLPLogExporter({
                 url: `${baseUrl}/v1/logs`,
-                headers: { "x-api-key": apiKey },
+                headers: logHeaders(`${baseUrl}/v1/logs`, { "x-api-key": apiKey }),
                 compression: CompressionAlgorithm.GZIP,
               }),
               options.mask,

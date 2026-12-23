@@ -27,6 +27,7 @@ describe("Client endpoint", () => {
     [undefined, undefined, `${new URL(DEFAULT_INGEST_ENDPOINT).origin}/v1/traces`],
     [undefined, "https://dev.example.test", "https://dev.example.test/v1/traces"],
     ["https://explicit.example.test", "https://dev.example.test", "https://explicit.example.test/v1/traces"],
+    ["https://collector.example.test/otel/v1/traces", undefined, "https://collector.example.test/otel/v1/traces"],
   ])("explicit %s with NEATLOGS_ENDPOINT %s exports to %s", async (explicit, env, expected) => {
     if (env === undefined) delete process.env.NEATLOGS_ENDPOINT;
     else process.env.NEATLOGS_ENDPOINT = env;
