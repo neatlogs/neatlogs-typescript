@@ -26,14 +26,19 @@ export function otlpHttpOptions(
   return { ...options, headers: () => ({ ...(config.headers as Record<string, string>), ...required }) };
 }
 
-/** The same rule for the upstream log exporter, which can only override inherited headers, so they are emptied. */
-export function logHeaders(url: string, headers: Record<string, string> | undefined): Record<string, string> | undefined {
-  if (!isNeatlogsHost(url)) return headers;
-  const inherited = [process.env.OTEL_EXPORTER_OTLP_HEADERS, process.env.OTEL_EXPORTER_OTLP_LOGS_HEADERS]
-    .flatMap((list) => (list ?? '').split(','))
-    .map((pair) => pair.split("=")[0].trim())
-    .filter(Boolean);
-  if (!inherited.length) return headers;
-  const own = new Set(Object.keys(headers ?? {}).map((name) => name.toLowerCase()));
-  return { ...Object.fromEntries(inherited.filter((name) => !own.has(name.toLowerCase())).map((name) => [name, ''])), ...headers };
+const AMBIENT_LOG_HEADERS = ['OTEL_EXPORTER_OTLP_HEADERS', 'OTEL_EXPORTER_OTLP_LOGS_HEADERS'];
+
+/**
+ * The same rule for the upstream log exporter. It reads the variables itself, in its constructor, and
+ * decodes the names, so they are hidden for that one synchronous call instead of being overridden by name.
+ */
+export function withoutAmbientLogHeaders<T>(url: string, construct: () => T): T {
+  if (!isNeatlogsHost(url)) return construct();
+  const saved = AMBIENT_LOG_HEADERS.map((name) => [name, process.env[name]] as const);
+  for (const [name] of saved) delete process.env[name];
+  try {
+    return construct();
+  } finally {
+    for (const [name, value] of saved) if (value !== undefined) process.env[name] = value;
+  }
 }

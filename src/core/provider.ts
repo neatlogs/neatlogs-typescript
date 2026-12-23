@@ -234,8 +234,9 @@ export function claimCallbackRoot(span: Span): void {
  */
 export function getCurrentTraceRoot(): Span | undefined {
   const root = getNeatlogsRootSpan() ?? getActiveNeatlogsSpan();
-  // A parent from another service is not recording here; this service's own root may be a callback's.
-  if (root?.isRecording()) return root;
+  // A local root decides alone, even when it is sampled out: an enclosing callback run is another trace.
+  // Only without one, or below a parent in another service, can the root be a callback's.
+  if (root && !root.spanContext().isRemote) return root.isRecording() ? root : undefined;
   const owner = getNeatlogsProvider();
   for (const lookup of callbackRootLookups) {
     const found = lookup();

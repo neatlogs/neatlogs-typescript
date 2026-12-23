@@ -76,7 +76,7 @@ import {
 } from "./core/upload-authority.js";
 import type { InitOptions } from "./types.js";
 import { resolveIngestBaseUrl, resolveInitEndpoint } from "./core/endpoint.js";
-import { logHeaders } from "./core/otlp-http-options.js";
+import { withoutAmbientLogHeaders } from "./core/otlp-http-options.js";
 export { resolveIngestBaseUrl, resolveInitEndpoint };
 
 const logger = getLogger();
@@ -681,11 +681,11 @@ async function _performInit(options: InitOptions): Promise<void> {
       const logsEndpoint = endpoint.endsWith("/v1/logs")
         ? endpoint
         : `${baseUrl}/v1/logs`;
-      const otlpLogExporter = new OTLPLogExporter({
+      const otlpLogExporter = withoutAmbientLogHeaders(logsEndpoint, () => new OTLPLogExporter({
         url: logsEndpoint,
-        headers: logHeaders(logsEndpoint, resolvedKey ? { "x-api-key": resolvedKey } : undefined),
+        headers: resolvedKey ? { "x-api-key": resolvedKey } : undefined,
         compression: CompressionAlgorithm.GZIP,
-      });
+      }));
       const batchSize = options.batchSize ?? 100;
       logRecordProcessors.push(
         new ObservableBatchLogRecordProcessor(

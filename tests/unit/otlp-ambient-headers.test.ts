@@ -5,7 +5,7 @@ import { OTLPLogExporter } from '@opentelemetry/exporter-logs-otlp-proto';
 import { LoggerProvider, SimpleLogRecordProcessor } from '@opentelemetry/sdk-logs';
 import { NodeTracerProvider } from '@opentelemetry/sdk-trace-node';
 import { SimpleSpanProcessor } from '@opentelemetry/sdk-trace-base';
-import { logHeaders } from '../../src/core/otlp-http-options.js';
+import { withoutAmbientLogHeaders } from '../../src/core/otlp-http-options.js';
 import { OTLPTraceExporter } from '../../src/core/otlp-trace-exporter.js';
 
 // Real requests to a local server that stands in for each host.
@@ -21,7 +21,8 @@ beforeAll(() => new Promise<void>((resolve) => { server.listen(0, '127.0.0.1', r
 afterAll(() => new Promise<void>((resolve) => { server.close(() => resolve()); server.closeAllConnections(); }));
 beforeEach(() => {
   received.length = 0;
-  vi.stubEnv('OTEL_EXPORTER_OTLP_HEADERS', 'authorization=Bearer other-vendor,x-vendor-key=secret');
+  vi.stubEnv('OTEL_EXPORTER_OTLP_HEADERS', 'authorization=Bearer other-vendor,x-vendor-key=secret,x%2Dencoded=hidden,X-API-Key=wrong');
+  for (const signal of ['TRACES', 'LOGS']) vi.stubEnv(`OTEL_EXPORTER_OTLP_${signal}_HEADERS`, 'x%2Dsignal%2Dkey=per-signal');
 });
 afterEach(() => vi.unstubAllEnvs());
 
@@ -35,7 +36,7 @@ async function send(signal: 'traces' | 'logs', host: string) {
     await provider.forceFlush();
     await provider.shutdown();
   } else {
-    const exporter = new OTLPLogExporter({ url, headers: logHeaders(url, headers), httpAgentOptions: toLocal } as any);
+    const exporter = withoutAmbientLogHeaders(url, () => new OTLPLogExporter({ url, headers, httpAgentOptions: toLocal } as any));
     const processor = new SimpleLogRecordProcessor(exporter);
     const provider = new LoggerProvider({ processors: [processor] } as any);
     (provider as any).addLogRecordProcessor?.(processor);
@@ -50,11 +51,12 @@ describe.each(['traces', 'logs'] as const)('OTEL_EXPORTER_OTLP_HEADERS on %s', (
   it.each(['ingest.neatlogs.com', 'eu.ingest.neatlogs.com'])('never reaches %s', async (host) => {
     const [headers] = await send(signal, host);
     expect(headers['x-api-key']).toBe('neatlogs-key');
-    expect(JSON.stringify(headers)).not.toMatch(/other-vendor|secret/);
+    expect(JSON.stringify(headers)).not.toMatch(/other-vendor|secret|hidden|wrong|per-signal/);
+    expect(process.env.OTEL_EXPORTER_OTLP_LOGS_HEADERS).toBe('x%2Dsignal%2Dkey=per-signal');
   });
 
   it('still reaches the user\'s own collector', async () => {
     const [headers] = await send(signal, 'collector.internal');
-    expect(headers).toMatchObject({ 'x-api-key': 'neatlogs-key', authorization: 'Bearer other-vendor', 'x-vendor-key': 'secret' });
+    expect(headers).toMatchObject({ 'x-api-key': 'neatlogs-key', authorization: 'Bearer other-vendor', 'x-vendor-key': 'secret', 'x-encoded': 'hidden', 'x-signal-key': 'per-signal' });
   });
 });

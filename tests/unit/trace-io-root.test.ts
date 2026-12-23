@@ -6,7 +6,7 @@ import { InMemorySpanExporter, SimpleSpanProcessor } from '@opentelemetry/sdk-tr
 import { Annotation, END, START, StateGraph } from '@langchain/langgraph';
 import { setTraceInput, setTraceOutput } from '../../src/core/context.js';
 import { Client } from '../../src/core/client.js';
-import { _setNeatlogsProvider, withNeatlogsRemoteParent } from '../../src/core/provider.js';
+import { _setNeatlogsProvider, withNeatlogsRemoteParent, withNeatlogsSpan } from '../../src/core/provider.js';
 import { span } from '../../src/decorators/index.js';
 import { langchainHandler } from '../../src/langchain.js';
 import { openaiAgentsProcessor } from '../../src/openai-agents.js';
@@ -159,5 +159,16 @@ describe('trace input and output reach the root', () => {
     });
     const stamped = exporter.getFinishedSpans().filter((s) => 'neatlogs.input.value' in s.attributes);
     expect(stamped.map((s) => s.parentSpanId)).toEqual(['b7ad6b7169203331']);
+  });
+
+  it.each(['LangGraph', 'OpenAI Agents'])('never on an enclosing %s run from a local trace that is sampled out', async (framework) => {
+    const sampledOut = otelTrace.wrapSpanContext({ traceId: '1'.repeat(32), spanId: '2'.repeat(16), traceFlags: TraceFlags.NONE });
+    const inside = () => {
+      setTraceInput('of the run');
+      withNeatlogsSpan(sampledOut, () => setTraceInput('of the sampled-out trace'));
+    };
+    if (framework === 'LangGraph') await graphCalling(inside).invoke({ text: 'x' }, { callbacks: [langchainHandler()] });
+    else await agentRun(openaiAgentsProcessor(), 'trace_sampled', inside);
+    expect(declared(exporter)).toEqual([expect.stringContaining('of the run')]);
   });
 });
