@@ -3,6 +3,9 @@ import { LocalRunApiError, type LocalRunApi } from './replay/run-api.js';
 
 export type RunStatus = Awaited<ReturnType<LocalRunApi['status']>>;
 
+/** The longest a single run API request may take, whatever time is left before the deadline. */
+export const MAX_RUN_REQUEST_MILLIS = 30_000;
+
 export function isRunTerminal(status: RunStatus): boolean {
   return ['completed', 'partial', 'failed', 'cancelled', 'timed_out'].includes(status.state);
 }
@@ -22,14 +25,14 @@ export async function recoverRunRequest<T>(
 ): Promise<{ data: T; terminal?: never } | { terminal: RunStatus; data?: never }> {
   for (;;) {
     try {
-      return { data: await operation(Math.max(1, Math.min(30_000, deadline - Date.now()))) };
+      return { data: await operation(Math.max(1, Math.min(MAX_RUN_REQUEST_MILLIS, deadline - Date.now()))) };
     } catch (error) {
       const closed = error instanceof LocalRunApiError && error.code === 'RUN_CLOSED';
       if (!isUncertain(error) && !closed) throw error;
       if (recovery) {
         try {
           // Give the final read time to confirm a mutation that consumed the deadline.
-          const probeTimeout = Math.max(1000, Math.min(30_000, deadline - Date.now()));
+          const probeTimeout = Math.max(1000, Math.min(MAX_RUN_REQUEST_MILLIS, deadline - Date.now()));
           const status = await recovery.api.status(recovery.runId, false, probeTimeout);
           if (isRunTerminal(status)) return { terminal: status };
         } catch (probeError) {

@@ -22,7 +22,7 @@ const localConflict = z.object({
 }).strict();
 type LocalConflict = z.infer<typeof localConflict>;
 export class LocalRunApiError extends Error {
-  constructor(message: string, readonly status?: number, readonly code?: string, readonly details?: LocalConflict) {
+  constructor(message: string, readonly status?: number, readonly code?: string, readonly details?: LocalConflict, readonly timedOut = false) {
     super(message); this.name = 'LocalRunApiError';
   }
 }
@@ -58,6 +58,8 @@ export class LocalRunApi {
   private async request(path: string, body: unknown, key: string | undefined, timeout: number, method: 'GET' | 'POST' = 'POST', responseLimit = 64 * 1024, resource: 'runs' | 'evaluations' = 'runs'): Promise<unknown> {
     const serialized = body === undefined ? undefined : serializeCaptureBody(body), controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeout);
+    // A retried request that then times out failed first; it is not only out of time.
+    let retriedFailure = false;
     try {
       let renewed = false;
       for (let attempt = 0; ; attempt++) {
@@ -68,11 +70,15 @@ export class LocalRunApi {
             method, body: serialized, redirect: 'error', signal: controller.signal,
             headers: { Authorization: `Bearer ${sentToken}`, 'x-project-id': this.projectId, 'Content-Type': 'application/json', ...(key ? { 'Idempotency-Key': key } : {}) },
           }));
-        } catch (error) { if (attempt === 0 && !controller.signal.aborted) continue; throw error; }
-        if (attempt === 0 && [500, 502, 503, 504].includes(response.status)) { await response.body?.cancel(); continue; }
+        } catch (error) { if (attempt === 0 && !controller.signal.aborted) { retriedFailure = true; continue; } throw error; }
+        if (attempt === 0 && [500, 502, 503, 504].includes(response.status)) { await response.body?.cancel(); retriedFailure = true; continue; }
         if (response.status === 401 && !renewed && this.refreshAccessToken) {
           await response.body?.cancel();
-          this.token = await this.refreshAccessToken(sentToken);
+          try { this.token = await this.refreshAccessToken(sentToken); }
+          catch (error) {
+            // The API refused the request; report why, never as a timeout or an uncertain write.
+            throw new LocalRunApiError(error instanceof Error && error.message ? error.message : 'Sign-in could not be renewed.', 401, 'CREDENTIAL_RENEWAL_FAILED');
+          }
           renewed = true;
           continue;
         }
@@ -91,7 +97,8 @@ export class LocalRunApi {
       }
     } catch (error) {
       if (error instanceof LocalRunApiError) throw error;
-      throw new LocalRunApiError(controller.signal.aborted ? 'Run API request timed out.' : 'Run API request failed.', undefined, 'RUN_API_TRANSPORT_FAILURE');
+      const aborted = controller.signal.aborted;
+      throw new LocalRunApiError(aborted ? 'Run API request timed out.' : 'Run API request failed.', undefined, 'RUN_API_TRANSPORT_FAILURE', undefined, aborted && !retriedFailure);
     } finally { clearTimeout(timer); }
   }
   async register(input: {
