@@ -7,7 +7,7 @@
  * opencode automatically — no per-call wiring — turning each opencode TURN into
  * its own neatlogs trace (mirrors @neatlogs/claude-code):
  *
- *   WORKFLOW  opencode.turn        (one TRACE per user turn; parents that turn's spans)
+ *   WORKFLOW  <Session Title> · Turn <N>  (one TRACE per user turn; parents that turn's spans)
  *     ↳ LLM   assistant turn       (per completed assistant message)
  *     ↳ TOOL  tool execution       (tool.execute.before → tool.execute.after)
  *
@@ -34,8 +34,19 @@
  * Env:
  *   NEATLOGS_API_KEY            required to export
  *   NEATLOGS_ENDPOINT           backend base URL (default https://ingest.neatlogs.com)
+ *   NEATLOGS_SESSION_NAME       optional explicit session display name override
  */
 
+import {
+  closeSync,
+  constants as fsConstants,
+  fstatSync,
+  lstatSync,
+  openSync,
+  readSync,
+  statSync,
+} from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
 import {
   TraceShipper,
   type OtlpSpan,
@@ -50,6 +61,11 @@ import {
   attrDouble,
 } from './opencode-trace-shipper.js';
 import { DEFAULT_INGEST_ENDPOINT } from './constants.js';
+import {
+  MAX_SESSION_NAME_CODE_POINTS,
+  SESSION_NAME_KEY,
+  sanitizeSessionName,
+} from './core/session.js';
 
 /** A span being built incrementally — ended (and shipped) later. */
 interface OpenSpan {
@@ -60,12 +76,25 @@ interface OpenSpan {
   attributes: OtlpKeyValue[];
 }
 
+interface PromptComparable {
+  raw: string;
+  sanitized: string;
+}
+
 interface SessionState {
   /** Per-TURN trace id — minted when the turn's root opens, so each turn is its
    * own trace. Undefined between turns. */
   traceId?: Uint8Array;
   /** The current turn's WORKFLOW root span (created on chat.message, ended on idle). */
   rootSpan?: OpenSpan;
+  /** Monotonic 1-based turn counter for this session (incremented in startRoot). */
+  turnNumber: number;
+  /** Validated explicit non-prompt session title (from session.created / session.updated / _input.sessionTitle). */
+  explicitTitle?: string;
+  /** Raw source of explicitTitle so out-of-order prompt arrivals can re-check it. */
+  explicitTitleRaw?: string;
+  /** Bounded normalized prompt prefixes recorded on this session for anti-prompt-leak checks. */
+  promptComparables: PromptComparable[];
   /** Open TOOL spans keyed by callID → start time. */
   toolStarts: Map<string, { spanId: Uint8Array; startNano: string; tool: string; args: any }>;
   /** Accumulated assistant text per messageID (from text parts). */
@@ -87,8 +116,10 @@ interface SessionState {
 export const NeatlogsOpencodePlugin = async (_ctx: any): Promise<Record<string, any>> => {
   const apiKey = (process.env.NEATLOGS_API_KEY ?? '').trim();
   const endpoint = (process.env.NEATLOGS_ENDPOINT ?? DEFAULT_INGEST_ENDPOINT).trim();
-  const workflowName = 'opencode';
+  const workflowName = 'OpenCode';
   const debug = String(process.env.NEATLOGS_DEBUG || '').toLowerCase() === 'true';
+  const envSessionName = sanitizeSessionName(process.env.NEATLOGS_SESSION_NAME);
+  const contextDir = resolveContextDirectory(_ctx);
 
   const shipper = new TraceShipper({ apiKey, endpoint, workflowName, debug });
   const sessions = new Map<string, SessionState>();
@@ -97,6 +128,8 @@ export const NeatlogsOpencodePlugin = async (_ctx: any): Promise<Record<string, 
     let s = sessions.get(sessionID);
     if (!s) {
       s = {
+        turnNumber: 0,
+        promptComparables: [],
         toolStarts: new Map(),
         outputParts: new Map(),
         toolCalls: new Map(),
@@ -109,21 +142,47 @@ export const NeatlogsOpencodePlugin = async (_ctx: any): Promise<Record<string, 
     return s;
   }
 
+  /** Resolve a privacy-safe, non-prompt session title for `sessionID`. */
+  function resolveSessionTitle(st: SessionState, sessionID: string): string {
+    if (envSessionName) return envSessionName;
+    if (st.explicitTitle && (!st.explicitTitleRaw || !isPromptDerivedTitle(st.explicitTitleRaw, st))) {
+      return st.explicitTitle;
+    }
+    return buildStructuralSessionTitle(contextDir, sessionID);
+  }
+
+  /** Keep an open turn-root WORKFLOW span's name and `neatlogs.session.name` aligned. */
+  function syncOpenRootSpan(st: SessionState, sessionID: string): void {
+    if (!st.rootSpan) return;
+    const sessionTitle = resolveSessionTitle(st, sessionID);
+    st.rootSpan.name = formatTurnTitle(sessionTitle, st.turnNumber);
+    const existing = st.rootSpan.attributes.find((a) => a.key === SESSION_NAME_KEY);
+    if (existing) {
+      existing.value = { stringValue: sessionTitle };
+    } else {
+      st.rootSpan.attributes.push({ key: SESSION_NAME_KEY, value: { stringValue: sessionTitle } });
+    }
+  }
+
   /** Start the per-turn WORKFLOW root span, minting a fresh trace id for this
    * turn (idempotent within a turn). `neatlogs.session.id` groups the session's
    * turn-traces in the UI. */
   function startRoot(st: SessionState, sessionID: string): void {
     if (st.rootSpan) return;
+    st.turnNumber += 1;
+    const sessionTitle = resolveSessionTitle(st, sessionID);
     st.traceId = generateTraceId();
     st.rootSpan = {
       spanId: generateSpanId(),
-      name: 'opencode.turn',
+      name: formatTurnTitle(sessionTitle, st.turnNumber),
       startNano: nowNanoString(),
       attributes: [
         { key: 'neatlogs.span.kind', value: { stringValue: 'WORKFLOW' } },
+        { key: 'neatlogs.workflow_name', value: { stringValue: workflowName } },
         { key: 'neatlogs.agent.framework', value: { stringValue: 'opencode' } },
         { key: 'neatlogs.conversation.id', value: { stringValue: sessionID } },
         { key: 'neatlogs.session.id', value: { stringValue: sessionID } },
+        { key: SESSION_NAME_KEY, value: { stringValue: sessionTitle } },
       ],
     };
   }
@@ -132,6 +191,7 @@ export const NeatlogsOpencodePlugin = async (_ctx: any): Promise<Record<string, 
    * Clears the turn's trace id + accumulators so the next turn is a fresh trace. */
   async function closeAndFlush(st: SessionState, sessionID: string): Promise<void> {
     if (st.rootSpan && st.traceId) {
+      syncOpenRootSpan(st, sessionID);
       const attrs = st.rootSpan.attributes.slice();
       setIO(attrs, 'WORKFLOW', st.currentInput || undefined, st.lastAssistantText || undefined);
       shipper.enqueue({
@@ -194,7 +254,7 @@ export const NeatlogsOpencodePlugin = async (_ctx: any): Promise<Record<string, 
       }
     },
 
-    /** Fired when the user submits a prompt — open the turn's AGENT root. */
+    /** Fired when the user submits a prompt — open the turn's WORKFLOW root. */
     'chat.message': async (_input: any, output: any) => {
       try {
         const sessionID = String(_input?.sessionID ?? output?.sessionID ?? '');
@@ -207,8 +267,15 @@ export const NeatlogsOpencodePlugin = async (_ctx: any): Promise<Record<string, 
               .map((p: any) => p.text)
               .join('\n')
           : '';
-        if (text) st.currentInput = text;
+        if (text) {
+          st.currentInput = text;
+          recordPrompt(st, text);
+        }
+        if (typeof _input?.sessionTitle === 'string') {
+          captureExplicitTitle(st, _input.sessionTitle);
+        }
         startRoot(st, sessionID);
+        syncOpenRootSpan(st, sessionID);
       } catch {
         /* ignore */
       }
@@ -226,10 +293,18 @@ export const NeatlogsOpencodePlugin = async (_ctx: any): Promise<Record<string, 
       }
     },
 
-    /** Global event bus — message parts, assistant completions, session idle. */
+    /** Global event bus — message parts, assistant completions, session lifecycle. */
     event: async ({ event }: { event: any }) => {
       try {
-        await handleEvent(shipper, sessions, stateFor, startRoot, closeAndFlush, event);
+        await handleEvent(
+          shipper,
+          sessions,
+          stateFor,
+          startRoot,
+          syncOpenRootSpan,
+          closeAndFlush,
+          event,
+        );
       } catch {
         // never break opencode over tracing
       }
@@ -287,11 +362,25 @@ function handleEvent(
   sessions: Map<string, SessionState>,
   stateFor: (sessionID: string) => SessionState,
   startRoot: (st: SessionState, sessionID: string) => void,
+  syncOpenRootSpan: (st: SessionState, sessionID: string) => void,
   closeAndFlush: (st: SessionState, sessionID: string) => Promise<void>,
   event: any,
 ): Promise<unknown> | undefined {
   const type = event?.type;
   const props = event?.properties ?? {};
+
+  // Capture explicit non-prompt session titles from session lifecycle events.
+  if (type === 'session.created' || type === 'session.updated') {
+    const sessionID = props.info?.id ?? props.sessionID ?? props.session_id;
+    const rawTitle = props.info?.title ?? props.title;
+    if (!sessionID || typeof rawTitle !== 'string' || !rawTitle.trim()) return undefined;
+    const sid = String(sessionID);
+    const st = stateFor(sid);
+    if (captureExplicitTitle(st, rawTitle)) {
+      syncOpenRootSpan(st, sid);
+    }
+    return undefined;
+  }
 
   // Accumulate text + tool-call parts on an assistant message.
   if (type === 'message.part.updated' || type === 'message.part.completed') {
@@ -570,4 +659,366 @@ function safeStringify(value: unknown): string {
   } catch {
     return String(value);
   }
+}
+
+// ---------------------------------------------------------------------------
+// Privacy-safe session naming & git metadata helpers (zero subprocess spawns)
+// ---------------------------------------------------------------------------
+
+const MAX_GIT_FILE_BYTES = 4096;
+const MAX_GIT_PARENT_DEPTH = 16;
+const MAX_PROMPT_COMPARE_RAW_UNITS = 65_536;
+const MAX_PROMPT_COMPARE_CLEAN_UNITS = 1024;
+const MAX_TRACKED_PROMPTS = 16;
+const MAX_SHORT_ID_SCAN_UNITS = 256;
+
+function resolveContextDirectory(ctx: any): string | undefined {
+  const candidates = [ctx?.directory, ctx?.worktree, ctx?.project?.worktree];
+  for (const candidate of candidates) {
+    if (typeof candidate === 'string' && candidate.trim().length > 0) {
+      return candidate.trim();
+    }
+  }
+  return undefined;
+}
+
+/** Linear-time trailing `/` and `\` trimmer (avoids quadratic regex backtracking). */
+function stripTrailingSlashes(value: string): string {
+  let end = value.length;
+  while (
+    end > 0 &&
+    (value.charCodeAt(end - 1) === 47 /* / */ || value.charCodeAt(end - 1) === 92 /* \ */)
+  ) {
+    end -= 1;
+  }
+  return end === value.length ? value : value.slice(0, end);
+}
+
+function extractRepoName(dir: string): string | undefined {
+  const stripped = stripTrailingSlashes(dir.trim());
+  if (!stripped) return undefined;
+  let sep = stripped.length - 1;
+  while (sep >= 0 && stripped.charCodeAt(sep) !== 47 && stripped.charCodeAt(sep) !== 92) {
+    sep -= 1;
+  }
+  const base = sep >= 0 ? stripped.slice(sep + 1) : stripped;
+  if (!base || base === '.' || base === '..' || /^[A-Za-z]:$/.test(base)) {
+    return undefined;
+  }
+  return sanitizeSessionName(base);
+}
+
+function shortSessionId(sessionID: string): string {
+  let out = '';
+  const limit = Math.min(sessionID.length, MAX_SHORT_ID_SCAN_UNITS);
+  for (let i = 0; i < limit && out.length < 8; i += 1) {
+    const c = sessionID.charCodeAt(i);
+    const allowed =
+      (c >= 48 && c <= 57) || // 0-9
+      (c >= 65 && c <= 90) || // A-Z
+      (c >= 97 && c <= 122) || // a-z
+      c === 95 || // _
+      c === 45; // -
+    if (allowed) out += sessionID[i];
+  }
+  return out;
+}
+
+function readBoundedRegularFile(
+  filePath: string,
+  maxBytes = MAX_GIT_FILE_BYTES,
+): string | undefined {
+  let fd: number | undefined;
+  try {
+    const lst = lstatSync(filePath);
+    if (lst.isSymbolicLink() || !lst.isFile()) return undefined;
+    const flags =
+      fsConstants.O_RDONLY |
+      (fsConstants.O_NOFOLLOW ?? 0) |
+      (fsConstants.O_NONBLOCK ?? 0);
+    fd = openSync(filePath, flags);
+    const fst = fstatSync(fd);
+    if (!fst.isFile() || fst.size <= 0 || fst.size > maxBytes) return undefined;
+    const buf = Buffer.allocUnsafe(fst.size);
+    const bytesRead = readSync(fd, buf, 0, fst.size, 0);
+    return buf.subarray(0, bytesRead).toString('utf8');
+  } catch {
+    return undefined;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+}
+
+function parseBranchFromHead(headContent: string): string | undefined {
+  const nl = headContent.indexOf('\n');
+  let firstLine = nl >= 0 ? headContent.slice(0, nl) : headContent;
+  if (firstLine.endsWith('\r')) firstLine = firstLine.slice(0, -1);
+  firstLine = firstLine.trim();
+  const REF_PREFIX = 'ref: refs/heads/';
+  if (!firstLine.startsWith(REF_PREFIX)) return undefined;
+  const rawBranch = firstLine.slice(REF_PREFIX.length).trim();
+  if (!rawBranch) return undefined;
+  return sanitizeSessionName(rawBranch);
+}
+
+/**
+ * Pure `node:fs` git branch reader with symlink rejection (`lstatSync` +
+ * `O_NOFOLLOW`), regular-file validation (`fstatSync`), and a 4096-byte read
+ * bound. Supports both `.git/HEAD` directories and `.git` `gitdir:` worktree
+ * files without spawning any `git` subprocess.
+ */
+function readGitBranchFromCwd(cwd: string): string | undefined {
+  if (typeof cwd !== 'string') return undefined;
+  const trimmed = stripTrailingSlashes(cwd.trim());
+  if (!trimmed || trimmed.includes('\0')) return undefined;
+
+  try {
+    if (!statSync(trimmed).isDirectory()) return undefined;
+  } catch {
+    return undefined;
+  }
+
+  let dir = trimmed;
+  for (let depth = 0; depth <= MAX_GIT_PARENT_DEPTH; depth += 1) {
+    const gitPath = join(dir, '.git');
+    let gitStat;
+    try {
+      gitStat = lstatSync(gitPath);
+    } catch (err: any) {
+      if (err?.code !== 'ENOENT') return undefined;
+      const parent = dirname(dir);
+      if (parent === dir) return undefined;
+      try {
+        if (lstatSync(parent).isSymbolicLink()) return undefined;
+      } catch {
+        return undefined;
+      }
+      dir = parent;
+      continue;
+    }
+
+    // Stop as soon as a `.git` entry exists; never walk past a rejected `.git`.
+    if (gitStat.isSymbolicLink()) return undefined;
+
+    let gitDir: string | undefined;
+    if (gitStat.isDirectory()) {
+      gitDir = gitPath;
+    } else if (gitStat.isFile()) {
+      const content = readBoundedRegularFile(gitPath, MAX_GIT_FILE_BYTES);
+      if (!content) return undefined;
+      const nl = content.indexOf('\n');
+      let firstLine = nl >= 0 ? content.slice(0, nl) : content;
+      if (firstLine.endsWith('\r')) firstLine = firstLine.slice(0, -1);
+      firstLine = firstLine.trim();
+      if (!firstLine.startsWith('gitdir:')) return undefined;
+      const rawTarget = firstLine.slice('gitdir:'.length).trim();
+      if (!rawTarget || rawTarget.includes('\0')) return undefined;
+      const resolved = stripTrailingSlashes(resolve(dir, rawTarget));
+      if (!resolved) return undefined;
+      try {
+        const targetStat = lstatSync(resolved);
+        if (targetStat.isSymbolicLink() || !targetStat.isDirectory()) return undefined;
+      } catch {
+        return undefined;
+      }
+      gitDir = resolved;
+    } else {
+      return undefined;
+    }
+
+    const headContent = readBoundedRegularFile(join(gitDir, 'HEAD'), MAX_GIT_FILE_BYTES);
+    if (!headContent) return undefined;
+    return parseBranchFromHead(headContent);
+  }
+
+  return undefined;
+}
+
+function buildStructuralSessionTitle(
+  contextDir: string | undefined,
+  sessionID: string,
+): string {
+  const shortId = shortSessionId(sessionID);
+  const repoName = contextDir ? extractRepoName(contextDir) : undefined;
+  const branch = repoName && contextDir ? readGitBranchFromCwd(contextDir) : undefined;
+  const base = repoName ? (branch ? `${repoName} (${branch})` : repoName) : 'Session';
+  const sanitizedBase = sanitizeSessionName(base) ?? 'Session';
+  if (!shortId) return sanitizedBase;
+
+  const suffix = ` · ${shortId}`;
+  const suffixLen = Array.from(suffix).length;
+  const maxBaseLen = Math.max(1, MAX_SESSION_NAME_CODE_POINTS - suffixLen);
+  const baseChars = Array.from(sanitizedBase);
+  const boundedBase =
+    baseChars.length <= maxBaseLen
+      ? sanitizedBase
+      : baseChars.slice(0, maxBaseLen).join('').trimEnd();
+  const combined = boundedBase ? `${boundedBase}${suffix}` : `Session${suffix}`;
+  return sanitizeSessionName(combined) ?? `Session${suffix}`;
+}
+
+function formatTurnTitle(sessionTitle: string, turnNumber: number): string {
+  const safeTurn = Number.isFinite(turnNumber) && turnNumber >= 1 ? Math.trunc(turnNumber) : 1;
+  const suffix = ` · Turn ${safeTurn}`;
+  const suffixLen = Array.from(suffix).length;
+  const cleanTitle = sanitizeSessionName(sessionTitle) ?? 'Session';
+  const maxTitleLen = Math.max(0, MAX_SESSION_NAME_CODE_POINTS - suffixLen);
+  const titleChars = Array.from(cleanTitle);
+  if (titleChars.length <= maxTitleLen) {
+    return `${cleanTitle}${suffix}`;
+  }
+  const truncated = titleChars.slice(0, maxTitleLen).join('').trimEnd();
+  return truncated ? `${truncated}${suffix}` : suffix.trimStart();
+}
+
+function isPromptIgnoredCode(code: number): boolean {
+  return (
+    code <= 0x0008 ||
+    (code >= 0x000e && code <= 0x001f) ||
+    (code >= 0x007f && code <= 0x009f) ||
+    code === 0x00ad ||
+    code === 0x061c ||
+    (code >= 0x200b && code <= 0x200f) ||
+    (code >= 0x202a && code <= 0x202e) ||
+    code === 0x2060 ||
+    (code >= 0x2066 && code <= 0x2069) ||
+    code === 0xfeff
+  );
+}
+
+function isPromptWhitespaceCode(code: number): boolean {
+  return (
+    code === 0x0020 ||
+    (code >= 0x0009 && code <= 0x000d) ||
+    code === 0x00a0 ||
+    code === 0x1680 ||
+    (code >= 0x2000 && code <= 0x200a) ||
+    code === 0x2028 ||
+    code === 0x2029 ||
+    code === 0x202f ||
+    code === 0x205f ||
+    code === 0x3000
+  );
+}
+
+function normalizeForPromptCompare(value: string): string {
+  const limit = Math.min(value.length, MAX_PROMPT_COMPARE_RAW_UNITS);
+  let out = '';
+  let pendingSpace = false;
+  for (let i = 0; i < limit && out.length < MAX_PROMPT_COMPARE_CLEAN_UNITS; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = i + 1 < value.length ? value.charCodeAt(i + 1) : 0;
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        if (pendingSpace) {
+          if (out.length + 1 >= MAX_PROMPT_COMPARE_CLEAN_UNITS) break;
+          out += ' ';
+          pendingSpace = false;
+        }
+        out += value[i] + value[i + 1];
+        i += 1;
+      }
+      continue;
+    }
+    if ((code >= 0xdc00 && code <= 0xdfff) || isPromptIgnoredCode(code)) {
+      continue;
+    }
+    if (isPromptWhitespaceCode(code)) {
+      if (out.length > 0) pendingSpace = true;
+      continue;
+    }
+    if (pendingSpace) {
+      if (out.length + 1 >= MAX_PROMPT_COMPARE_CLEAN_UNITS) break;
+      out += ' ';
+      pendingSpace = false;
+    }
+    out += value[i];
+  }
+  return out.toLowerCase();
+}
+
+function stripTrailingEllipsis(value: string): string {
+  let end = value.length;
+  while (end > 0) {
+    const code = value.charCodeAt(end - 1);
+    if (code === 0x002e /* . */ || code === 0x2026 /* … */ || code === 0x0020 /* space */) {
+      end -= 1;
+    } else {
+      break;
+    }
+  }
+  return end === value.length ? value : value.slice(0, end);
+}
+
+function matchesPromptText(normTitle: string, coreTitle: string, normPrompt: string): boolean {
+  if (!normPrompt) return false;
+  if (normPrompt.includes(normTitle)) return true;
+  if (coreTitle && normPrompt.includes(coreTitle)) return true;
+  if (
+    normPrompt.length >= 12 &&
+    (normTitle.includes(normPrompt) || (coreTitle.length > 0 && coreTitle.includes(normPrompt)))
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function isPromptDerivedTitle(rawTitle: string, st: SessionState): boolean {
+  const normTitle = normalizeForPromptCompare(rawTitle);
+  if (!normTitle) return false;
+  const coreTitle = stripTrailingEllipsis(normTitle);
+  const sanitizedTitle = sanitizeSessionName(rawTitle);
+  const normSanitizedTitle = sanitizedTitle ? normalizeForPromptCompare(sanitizedTitle) : '';
+  const coreSanitizedTitle = normSanitizedTitle ? stripTrailingEllipsis(normSanitizedTitle) : '';
+
+  for (const prompt of st.promptComparables) {
+    if (
+      matchesPromptText(normTitle, coreTitle, prompt.raw) ||
+      (prompt.sanitized &&
+        normSanitizedTitle &&
+        matchesPromptText(normSanitizedTitle, coreSanitizedTitle, prompt.sanitized))
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function recordPrompt(st: SessionState, rawPrompt: string): void {
+  const rawNorm = normalizeForPromptCompare(rawPrompt);
+  if (!rawNorm) return;
+  const sanitized = sanitizeSessionName(rawPrompt);
+  const sanitizedNorm = sanitized ? normalizeForPromptCompare(sanitized) : '';
+
+  const exists = st.promptComparables.some(
+    (entry) => entry.raw === rawNorm && entry.sanitized === sanitizedNorm,
+  );
+  if (!exists) {
+    if (st.promptComparables.length >= MAX_TRACKED_PROMPTS) {
+      // Keep index 0 (first prompt) and evict oldest subsequent turn prompt.
+      st.promptComparables.splice(1, 1);
+    }
+    st.promptComparables.push({ raw: rawNorm, sanitized: sanitizedNorm });
+  }
+
+  if (st.explicitTitleRaw && isPromptDerivedTitle(st.explicitTitleRaw, st)) {
+    st.explicitTitleRaw = undefined;
+    st.explicitTitle = undefined;
+  }
+}
+
+function captureExplicitTitle(st: SessionState, rawTitle: string): boolean {
+  if (!rawTitle.trim()) return false;
+  if (isPromptDerivedTitle(rawTitle, st)) return false;
+  const sanitized = sanitizeSessionName(rawTitle);
+  if (!sanitized) return false;
+  st.explicitTitleRaw = rawTitle;
+  st.explicitTitle = sanitized;
+  return true;
 }

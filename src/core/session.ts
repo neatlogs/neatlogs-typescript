@@ -45,12 +45,85 @@ const REDACTED_SECRET_PLACEHOLDER = '[REDACTED]';
 const SESSION_NAME_SECRET_PATTERNS: readonly RegExp[] = [
   /(?<![A-Za-z0-9])Bearer\s+[A-Za-z0-9._~+/=-]{16,}/gi,
   /(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/g,
-  /-----BEGIN [A-Z0-9 ]+-----[\s\S]*?(?:-----END [A-Z0-9 ]+-----|$)/g,
   /(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{16,}/g,
   /(?<![A-Za-z0-9])(?:nli|nlsa|nloa|nlor|nldc|nlpk|nlac|nlw)_[A-Za-z0-9_-]{12,}/g,
-  /(?<![A-Za-z0-9])AKIA[0-9A-Z]{16}/g,
+  /(?<![A-Za-z0-9])(?:AKIA|ASIA)[0-9A-Z]{16}/g,
   /(?<![A-Za-z0-9])gh[pousr]_[A-Za-z0-9]{20,}/g,
+  /(?<![A-Za-z0-9])github_pat_[A-Za-z0-9_]{20,}/g,
+  /(?<![A-Za-z0-9])xox[a-z](?:\.xox[a-z])?-[A-Za-z0-9-]{10,}/g,
 ];
+
+function isPemLabelCode(code: number): boolean {
+  return (
+    (code >= 0x41 && code <= 0x5a) || // A-Z
+    (code >= 0x30 && code <= 0x39) || // 0-9
+    code === 0x20 // space
+  );
+}
+
+/**
+ * Monotonic O(N) PEM header/body scrubber (no regex backtracking).
+ * Redacts `-----BEGIN <LABEL>-----` through matching `-----END <LABEL>-----`
+ * or end of string when unclosed.
+ */
+function redactPemBlocks(value: string): string {
+  const BEGIN_PREFIX = '-----BEGIN ';
+  const END_PREFIX = '-----END ';
+  const DASHES = '-----';
+
+  let cursor = 0;
+  let out = '';
+  const len = value.length;
+
+  while (cursor < len) {
+    const start = value.indexOf(BEGIN_PREFIX, cursor);
+    if (start === -1) {
+      out += value.slice(cursor);
+      break;
+    }
+
+    const labelStart = start + BEGIN_PREFIX.length;
+    let p = labelStart;
+    while (p < len && isPemLabelCode(value.charCodeAt(p))) {
+      p += 1;
+    }
+
+    if (p === labelStart || !value.startsWith(DASHES, p)) {
+      // No BEGIN_PREFIX can start inside [labelStart, p) because label chars exclude '-'.
+      out += value.slice(cursor, p);
+      cursor = p;
+      continue;
+    }
+
+    out += value.slice(cursor, start) + REDACTED_SECRET_PLACEHOLDER;
+    let searchPos = p + DASHES.length;
+    let endAfter = -1;
+
+    while (searchPos < len) {
+      const endStart = value.indexOf(END_PREFIX, searchPos);
+      if (endStart === -1) break;
+      const endLabelStart = endStart + END_PREFIX.length;
+      let ep = endLabelStart;
+      while (ep < len && isPemLabelCode(value.charCodeAt(ep))) {
+        ep += 1;
+      }
+      if (ep > endLabelStart && value.startsWith(DASHES, ep)) {
+        endAfter = ep + DASHES.length;
+        break;
+      }
+      // No END_PREFIX can start inside [endLabelStart, ep).
+      searchPos = ep;
+    }
+
+    if (endAfter === -1) {
+      cursor = len;
+      break;
+    }
+    cursor = endAfter;
+  }
+
+  return out;
+}
 
 // Guard against very long JWTs (> cleaned + tail cap) whose signature segment
 // falls past the truncation boundary.
@@ -71,21 +144,24 @@ function cleanOptionalString(value: unknown): string | undefined {
 }
 
 // Non-whitespace ASCII controls (\x00-\x08, \x0e-\x1f, \x7f), C1 controls
-// (\x80-\x9f), and Unicode Bidi formatting controls.
+// (\x80-\x9f), zero-width format chars (\u00AD, \u200B-\u200D, \u2060, \uFEFF),
+// and Unicode Bidi formatting controls.
 function isControlCode(code: number): boolean {
   return (
     code <= 0x0008 ||
     (code >= 0x000e && code <= 0x001f) ||
     (code >= 0x007f && code <= 0x009f) ||
+    code === 0x00ad ||
     code === 0x061c ||
-    code === 0x200e ||
-    code === 0x200f ||
+    (code >= 0x200b && code <= 0x200f) ||
     (code >= 0x202a && code <= 0x202e) ||
-    (code >= 0x2066 && code <= 0x2069)
+    code === 0x2060 ||
+    (code >= 0x2066 && code <= 0x2069) ||
+    code === 0xfeff
   );
 }
 
-// Exact ECMAScript /\s/ whitespace code units so word boundaries match /\s+/g.
+// ECMAScript /\s/ whitespace code units (excluding \uFEFF, stripped as a format char above).
 function isWhitespaceCode(code: number): boolean {
   return (
     code === 0x0020 ||
@@ -97,8 +173,7 @@ function isWhitespaceCode(code: number): boolean {
     code === 0x2029 ||
     code === 0x202f ||
     code === 0x205f ||
-    code === 0x3000 ||
-    code === 0xfeff
+    code === 0x3000
   );
 }
 
@@ -251,7 +326,7 @@ export function sanitizeSessionName(value: unknown): string | undefined {
     const { cleaned, tokenTruncated } = extractBoundedCleanSessionName(value);
     if (!cleaned) return undefined;
 
-    let scrubbed = cleaned;
+    let scrubbed = redactPemBlocks(cleaned);
     for (const pattern of SESSION_NAME_SECRET_PATTERNS) {
       scrubbed = scrubbed.replace(pattern, REDACTED_SECRET_PLACEHOLDER);
     }

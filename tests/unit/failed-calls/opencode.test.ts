@@ -18,6 +18,8 @@ beforeEach(() => {
 afterEach(() => vi.restoreAllMocks());
 
 const named = (prefix: string) => shipped.filter((span) => span.name.startsWith(prefix));
+const workflowRoots = () =>
+  shipped.filter((span) => attr(span, 'neatlogs.span.kind') === 'WORKFLOW');
 const attr = (span: OtlpSpan, key: string) => {
   const value = span.attributes.find((a) => a.key === key)?.value;
   return value?.stringValue ?? value?.boolValue;
@@ -44,7 +46,8 @@ describe('NeatlogsOpencodePlugin span status', () => {
     expect(attr(llm, 'neatlogs.error.type')).toBe('APIError');
     expect(attr(llm, 'neatlogs.error.message')).toBe('Rate limit exceeded');
 
-    const [root] = named('opencode.turn');
+    const [root] = workflowRoots();
+    expect(root.name.endsWith(' · Turn 1')).toBe(true);
     expect(root.status).toEqual({ code: ERROR, message: 'Rate limit exceeded' });
   });
 
@@ -54,13 +57,17 @@ describe('NeatlogsOpencodePlugin span status', () => {
     ]);
 
     expect(named('opencode.llm.')[0].status?.code).toBe(OK);
-    expect(named('opencode.turn')[0].status).toEqual({ code: ERROR, message: 'boom' });
+    const [root] = workflowRoots();
+    expect(root.name.endsWith(' · Turn 1')).toBe(true);
+    expect(root.status).toEqual({ code: ERROR, message: 'boom' });
   });
 
   it('records a user abort as cancelled, not as an error', async () => {
     await turn({ error: { name: 'MessageAbortedError', data: { message: 'The operation was aborted.' } } });
 
-    for (const span of [named('opencode.llm.')[0], named('opencode.turn')[0]]) {
+    const [root] = workflowRoots();
+    expect(root.name.endsWith(' · Turn 1')).toBe(true);
+    for (const span of [named('opencode.llm.')[0], root]) {
       expect(span.status?.code).toBe(UNSET);
       expect(attr(span, 'neatlogs.stream.cancelled')).toBe(true);
     }
@@ -94,6 +101,8 @@ describe('NeatlogsOpencodePlugin span status', () => {
     await turn({ time: { completed: 1 } });
 
     expect(named('opencode.llm.')[0].status).toEqual({ code: OK });
-    expect(named('opencode.turn')[0].status).toEqual({ code: OK });
+    const [root] = workflowRoots();
+    expect(root.name.endsWith(' · Turn 1')).toBe(true);
+    expect(root.status).toEqual({ code: OK });
   });
 });

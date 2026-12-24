@@ -12,7 +12,7 @@ describe('OpenCode capture configuration', () => {
   it('does not expose content or workflow environment toggles', () => {
     expect(source).not.toContain('NEATLOGS_CAPTURE_SYSTEM_PROMPT');
     expect(source).not.toContain('NEATLOGS_WORKFLOW_NAME');
-    expect(source).toContain("const workflowName = 'opencode';");
+    expect(source).toContain("const workflowName = 'OpenCode';");
   });
 
   it('captures system prompts without an opt-in guard', () => {
