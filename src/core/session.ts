@@ -24,6 +24,7 @@ import {
   currentSessionFeatureName,
   currentSessionId,
   currentSessionName,
+  normalizeSessionId,
 } from './identity.js';
 
 const logger = getLogger();
@@ -356,6 +357,15 @@ function setAttributeFailOpen(span: Span, key: string, value: string): void {
   }
 }
 
+function readAttributeFailOpen(span: Span, key: string): unknown {
+  try {
+    const attrs = (span as any).attributes ?? (span as any)._attributes;
+    return attrs && typeof attrs === 'object' ? attrs[key] : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 function deleteAttributeFailOpen(span: Span, key: string): void {
   try {
     const attrs = (span as any).attributes ?? (span as any)._attributes;
@@ -396,21 +406,18 @@ export function applySessionAttributes(
     return;
   }
 
-  const storeSessionId = currentSessionId();
-  const resolvedSessionId = sessionId ?? storeSessionId;
+  const perCallSessionId = normalizeSessionId(sessionId);
+  const storeSessionId = normalizeSessionId(currentSessionId());
+  const resolvedSessionId = perCallSessionId ?? storeSessionId;
   if (resolvedSessionId) {
-    try {
-      span.setAttribute(SESSION_ID_KEY, String(resolvedSessionId));
-    } catch (error) {
-      logger.debug(`[session] Failed to set ${SESSION_ID_KEY}: ${error}`);
-    }
+    setAttributeFailOpen(span, SESSION_ID_KEY, resolvedSessionId);
   }
 
   // Only inherit store sessionName when sessionId was omitted or matches the
   // active identify() sessionId. A per-call sessionId override without an
   // explicit sessionName must never inherit the enclosing session's title.
   const sessionIdOverridden =
-    sessionId !== undefined && sessionId !== storeSessionId;
+    perCallSessionId !== undefined && perCallSessionId !== storeSessionId;
   const effectiveSessionName =
     options.sessionName !== undefined
       ? options.sessionName
@@ -426,12 +433,20 @@ export function applySessionAttributes(
     deleteAttributeFailOpen(span, SESSION_NAME_KEY);
   }
 
-  const parentSessionId = cleanOptionalString(
-    options.parentSessionId ?? currentParentSessionId(),
+  const storeParentSessionId = currentParentSessionId();
+  const resolvedParentId = cleanOptionalString(
+    options.parentSessionId ?? storeParentSessionId,
   );
-  const comparableSessionId = cleanOptionalString(resolvedSessionId);
-  if (parentSessionId && parentSessionId !== comparableSessionId) {
-    setAttributeFailOpen(span, PARENT_SESSION_ID_KEY, parentSessionId);
+  if (resolvedParentId && resolvedParentId !== resolvedSessionId) {
+    setAttributeFailOpen(span, PARENT_SESSION_ID_KEY, resolvedParentId);
+  } else if (
+    options.parentSessionId !== undefined ||
+    storeParentSessionId !== undefined ||
+    (resolvedSessionId !== undefined &&
+      cleanOptionalString(readAttributeFailOpen(span, PARENT_SESSION_ID_KEY)) ===
+        resolvedSessionId)
+  ) {
+    deleteAttributeFailOpen(span, PARENT_SESSION_ID_KEY);
   }
 
   const sessionFeatureName = cleanOptionalString(
@@ -439,6 +454,8 @@ export function applySessionAttributes(
   );
   if (sessionFeatureName) {
     setAttributeFailOpen(span, SESSION_FEATURE_NAME_KEY, sessionFeatureName);
+  } else if (options.sessionFeatureName !== undefined) {
+    deleteAttributeFailOpen(span, SESSION_FEATURE_NAME_KEY);
   }
 
   const sessionEntryPoint = cleanOptionalString(
@@ -446,5 +463,7 @@ export function applySessionAttributes(
   );
   if (sessionEntryPoint) {
     setAttributeFailOpen(span, SESSION_ENTRY_POINT_KEY, sessionEntryPoint);
+  } else if (options.sessionEntryPoint !== undefined) {
+    deleteAttributeFailOpen(span, SESSION_ENTRY_POINT_KEY);
   }
 }

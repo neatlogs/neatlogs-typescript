@@ -12,12 +12,18 @@ import {
   type ReadableSpan,
 } from '@opentelemetry/sdk-trace-base';
 
-import { getProviderTracer } from '../../src/core/auto-root.js';
+import {
+  getProviderTracer,
+  maybeOpenAutoRoot,
+  endAutoRoot,
+} from '../../src/core/auto-root.js';
 import {
   _setNeatlogsProvider,
+  getNeatlogsActiveContext,
   withNeatlogsSpan,
 } from '../../src/core/provider.js';
 import { identify } from '../../src/core/identity.js';
+import { isRootSpan } from '../../src/core/end-user.js';
 import { extractTraceContext } from '../../src/core/propagation.js';
 import { SESSION_ID_KEY, SESSION_NAME_KEY } from '../../src/core/session.js';
 import { captureMedia, resolvePendingMediaUploads } from '../../src/core/media.js';
@@ -377,5 +383,165 @@ describe('auto-root', () => {
     expect(invalidCtxLlm?.parentSpanId).toBeUndefined();
     expect(invalidCtxLlm?.attributes[SESSION_ID_KEY]).toBe('sess_ctx');
     expect(invalidCtxLlm?.attributes[SESSION_NAME_KEY]).toBe('Explicit Context Session');
+  });
+
+  it('maybeOpenAutoRoot inspects baseCtx and active context via SpanContext validity (no auto-root on remote/wrapped/ended/explicit parents)', () => {
+    const rawTracer = provider.getTracer('neatlogs.test');
+    const remoteTraceId = 'fedcba9876543210fedcba9876543210';
+    const remoteSpanId = '1234567890abcdef';
+
+    const localWrappedCtx = otelTrace.setSpan(
+      ROOT_CONTEXT,
+      otelTrace.wrapSpanContext({
+        traceId: '11112222333344445555666677778888',
+        spanId: '9999aaaabbbbcccc',
+        traceFlags: TraceFlags.SAMPLED,
+        isRemote: false,
+      }),
+    );
+    const explicitParent = rawTracer.startSpan('explicit.langchain.parent');
+    const explicitParentCtx = otelTrace.setSpan(ROOT_CONTEXT, explicitParent);
+    const endedParent = rawTracer.startSpan('ended.local.parent');
+    endedParent.end();
+    const endedParentCtx = otelTrace.setSpan(ROOT_CONTEXT, endedParent);
+    const invalidCtx = otelTrace.setSpan(
+      ROOT_CONTEXT,
+      otelTrace.wrapSpanContext(INVALID_SPAN_CONTEXT),
+    );
+
+    identify({ sessionId: 'sess_maybe', sessionName: 'Maybe AutoRoot Title' }, () => {
+      // 1. Remote W3C parent from extractTraceContext (both explicit baseCtx and active-context fallback).
+      extractTraceContext({ traceparent: `00-${remoteTraceId}-${remoteSpanId}-01` }, () => {
+        const resExplicit = maybeOpenAutoRoot(rawTracer, 'TOOL', getNeatlogsActiveContext());
+        expect(resExplicit.root).toBeUndefined();
+        const childA = rawTracer.startSpan('remote.tool.a', {}, resExplicit.ctx);
+        childA.end();
+
+        const resFallback = maybeOpenAutoRoot(rawTracer, 'TOOL');
+        expect(resFallback.root).toBeUndefined();
+        const childB = rawTracer.startSpan('remote.tool.b', {}, resFallback.ctx);
+        childB.end();
+      });
+
+      // 2. Explicit wrapSpanContext passed in baseCtx with no active ALS span.
+      const resWrapped = maybeOpenAutoRoot(rawTracer, 'TOOL', localWrappedCtx);
+      expect(resWrapped.root).toBeUndefined();
+
+      // 3. Explicit recording parent Context passed in baseCtx with no active ALS span.
+      const resExplicitParent = maybeOpenAutoRoot(rawTracer, 'TOOL', explicitParentCtx);
+      expect(resExplicitParent.root).toBeUndefined();
+
+      // 4. Already-ended local parent Context passed in baseCtx.
+      const resEnded = maybeOpenAutoRoot(rawTracer, 'TOOL', endedParentCtx);
+      expect(resEnded.root).toBeUndefined();
+
+      // 5. Positive control: INVALID_SPAN_CONTEXT / ROOT_CONTEXT opens an auto-root.
+      const resInvalid = maybeOpenAutoRoot(rawTracer, 'TOOL', invalidCtx);
+      expect(resInvalid.root).toBeDefined();
+      endAutoRoot(resInvalid.root);
+    });
+
+    explicitParent.end();
+
+    const spans = getSpans();
+    const autoRoots = spans.filter((s) => s.attributes['neatlogs.auto_root'] === true);
+    expect(autoRoots).toHaveLength(1);
+    expect(autoRoots[0].parentSpanId).toBeUndefined();
+    expect(autoRoots[0].attributes[SESSION_NAME_KEY]).toBe('Maybe AutoRoot Title');
+
+    for (const name of ['remote.tool.a', 'remote.tool.b']) {
+      const child = spans.find((s) => s.name === name);
+      expect(child?.spanContext().traceId).toBe(remoteTraceId);
+      expect(child?.parentSpanId).toBe(remoteSpanId);
+      expect(child?.attributes['neatlogs.auto_root']).toBeUndefined();
+      expect(child?.attributes[SESSION_NAME_KEY]).toBeUndefined();
+    }
+  });
+
+  it('span() preserves remote W3C parent from extractTraceContext and ended local parents without stamping sessionName or auto-root', () => {
+    const remoteTraceId = '0123456789abcdef0123456789abcdef';
+    const remoteSpanId = 'fedcba9876543210';
+
+    const remoteWorkflow = instrument(
+      {
+        kind: 'WORKFLOW',
+        name: 'remote.decorated.workflow',
+        sessionId: 'call_sess',
+        sessionName: 'Should Not Stamp Workflow',
+      },
+      () => 'wf-ok',
+    );
+    const remoteTool = instrument(
+      {
+        kind: 'TOOL',
+        name: 'remote.decorated.tool',
+        sessionId: 'call_sess',
+        sessionName: 'Should Not Stamp Tool',
+      },
+      () => 'tool-ok',
+    );
+
+    const parentTracer = provider.getTracer('test');
+    const endedParent = parentTracer.startSpan('ended.decorator.parent');
+    endedParent.end();
+
+    expect(isRootSpan()).toBe(true);
+    expect(isRootSpan(ROOT_CONTEXT)).toBe(true);
+    expect(
+      isRootSpan(otelTrace.setSpan(ROOT_CONTEXT, otelTrace.wrapSpanContext(INVALID_SPAN_CONTEXT))),
+    ).toBe(true);
+
+    identify({ sessionId: 'sess_remote_dec', sessionName: 'Remote Decorator Title' }, () => {
+      extractTraceContext({ traceparent: `00-${remoteTraceId}-${remoteSpanId}-01` }, () => {
+        expect(isRootSpan()).toBe(false);
+        expect(remoteWorkflow()).toBe('wf-ok');
+        expect(remoteTool()).toBe('tool-ok');
+      });
+
+      withNeatlogsSpan(endedParent, () => {
+        expect(isRootSpan()).toBe(false);
+        const endedWorkflow = instrument(
+          {
+            kind: 'WORKFLOW',
+            name: 'ended.decorated.workflow',
+            sessionId: 'ended_call_sess',
+            sessionName: 'Should Not Stamp Ended Workflow',
+          },
+          () => 'ended-wf',
+        );
+        const endedTool = instrument(
+          {
+            kind: 'TOOL',
+            name: 'ended.decorated.tool',
+            sessionId: 'ended_call_sess',
+            sessionName: 'Should Not Stamp Ended Tool',
+          },
+          () => 'ended-tool',
+        );
+        expect(endedWorkflow()).toBe('ended-wf');
+        expect(endedTool()).toBe('ended-tool');
+      });
+    });
+
+    const spans = getSpans();
+    expect(spans.some((s) => s.attributes['neatlogs.auto_root'])).toBe(false);
+
+    for (const name of ['remote.decorated.workflow', 'remote.decorated.tool']) {
+      const s = spans.find((item) => item.name === name);
+      expect(s).toBeDefined();
+      expect(s?.spanContext().traceId).toBe(remoteTraceId);
+      expect(s?.parentSpanId).toBe(remoteSpanId);
+      expect(s?.attributes[SESSION_ID_KEY]).toBeUndefined();
+      expect(s?.attributes[SESSION_NAME_KEY]).toBeUndefined();
+    }
+
+    for (const name of ['ended.decorated.workflow', 'ended.decorated.tool']) {
+      const s = spans.find((item) => item.name === name);
+      expect(s).toBeDefined();
+      expect(s?.spanContext().traceId).toBe(endedParent.spanContext().traceId);
+      expect(s?.parentSpanId).toBe(endedParent.spanContext().spanId);
+      expect(s?.attributes[SESSION_ID_KEY]).toBeUndefined();
+      expect(s?.attributes[SESSION_NAME_KEY]).toBeUndefined();
+    }
   });
 });
