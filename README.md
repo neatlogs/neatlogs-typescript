@@ -719,6 +719,27 @@ await streamText({
 | `NEATLOGS_API_KEY` | API key (fallback when `apiKey` option is not provided) |
 | `NEATLOGS_DISABLE_EXPORT` | Set to `true`, `1`, or `yes` to disable export |
 | `NEATLOGS_UPLOADS_ENABLED` | Set to `true`, `1`, or `yes` to enable authenticated typed-media and oversized-OTLP uploads |
+| `NEATLOGS_RELEASE` | Deployed version, ideally the full git commit SHA (fallback when the `release` option is not provided) |
+| `NEATLOGS_VCS_DETECT` | Set to `false` to stop detecting the running commit from your host, CI or `.git` |
+| `NEATLOGS_CAPTURE_CODE_LOCATION` | Set to `false` to stop recording the file and line of your code that started each span |
+
+Every trace records which commit of your repository produced it (`vcs.ref.head.revision`,
+`vcs.ref.head.name`, `vcs.repository.url.full`). The SDK takes the first of: `release` /
+`NEATLOGS_RELEASE` when it is a full commit SHA, `vcs.*` values on your own `tracerProvider` or in
+`OTEL_RESOURCE_ATTRIBUTES`, the `.git` checkout that tracks the file calling `init()`, then your
+host's commit variable (Vercel, Netlify, Render, Railway, Heroku and others). A CI job's variable is
+used when the code runs inside that job's checkout. Otherwise no commit is sent: the folder a process
+is started from does not say which code it runs. The branch and repository are only sent when they
+belong to the same commit, and never with credentials. `neatlogs.vcs.dirty` is set when uncommitted
+changes were seen at startup; its absence does not mean the checkout was clean.
+
+Built output such as `dist/` is usually not tracked by git, and container images usually ship without
+`.git`. Pass the commit at build time there (`docker build --build-arg GIT_SHA=$(git rev-parse HEAD)`
+with `ENV NEATLOGS_RELEASE=$GIT_SHA`).
+
+The file that started a span is never sent as an absolute path: it starts at your repository, or at
+your application's folder when there is no `.git`. `neatlogs.code.file.revision` is the trace's
+commit when git confirms that it holds the file; without a `git` binary nothing is confirmed.
 
 ### Programmatic Configuration
 

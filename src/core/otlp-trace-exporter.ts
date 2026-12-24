@@ -1,9 +1,10 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { ExportResultCode } from '@opentelemetry/core';
 import { OTLPExporterBase, type OTLPExporterNodeConfigBase } from '@opentelemetry/otlp-exporter-base';
-import { createOtlpHttpExportDelegate, convertLegacyHttpOptions } from '@opentelemetry/otlp-exporter-base/node-http';
+import { createOtlpHttpExportDelegate } from '@opentelemetry/otlp-exporter-base/node-http';
 import { ProtobufTraceSerializer, type ISerializer, type IExportTraceServiceResponse } from '@opentelemetry/otlp-transformer';
 import type { ReadableSpan } from '@opentelemetry/sdk-trace-base';
+import { otlpHttpOptions } from './otlp-http-options.js';
 import { __version__ } from '../version.js';
 
 type Acknowledgement = { kind: 'pending' } | { kind: 'accepted' } | { kind: 'failed'; error: Error };
@@ -32,7 +33,7 @@ export class OTLPTraceExporter extends OTLPExporterBase<ReadableSpan[]> {
       },
     };
     const delegate = createOtlpHttpExportDelegate(
-      convertLegacyHttpOptions(config, 'TRACES', 'v1/traces', {
+      otlpHttpOptions(config, 'TRACES', 'v1/traces', {
         'User-Agent': `Neatlogs/${__version__}`,
         'Content-Type': 'application/x-protobuf',
       }),

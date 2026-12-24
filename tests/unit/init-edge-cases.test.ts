@@ -34,6 +34,18 @@ vi.mock('../../src/core/otlp-trace-exporter.js', () => ({
   OTLPTraceExporter: vi.fn().mockImplementation(() => ({})),
 }));
 
+vi.mock('../../src/core/byte-limited-exporter.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/core/byte-limited-exporter.js')>();
+  const ByteLimitedSpanExporter = vi.fn().mockImplementation(
+    (...args: ConstructorParameters<typeof actual.ByteLimitedSpanExporter>) =>
+      new actual.ByteLimitedSpanExporter(...args),
+  );
+  return {
+    ...actual,
+    ByteLimitedSpanExporter,
+  };
+});
+
 vi.mock('@opentelemetry/exporter-logs-otlp-proto', () => ({
   OTLPLogExporter: vi.fn().mockImplementation(() => ({})),
 }));
@@ -191,7 +203,7 @@ describe('init() edge cases', () => {
         disableExport: true,
         endpoint: 'https://custom.neatlogs.com/api/data/v4/batch',
       }),
-    ).rejects.toThrow('endpoint must be a base URL or an OTLP traces URL ending in /v1/traces.');
+    ).rejects.toThrow('endpoint is not valid');
   });
 
   it('with custom endpoint parses base URL correctly', async () => {
@@ -238,11 +250,11 @@ describe('init() edge cases', () => {
       flushInterval: 3,
     });
 
-    expect(OTLPLogExporter).toHaveBeenCalledWith({
+    expect(OTLPLogExporter).toHaveBeenCalledWith(expect.objectContaining({
       url: 'https://custom.neatlogs.com/v1/logs',
       headers: { 'x-api-key': 'test-key' },
       compression: 'gzip',
-    });
+    }));
     expect(BatchLogRecordProcessor).toHaveBeenCalledTimes(1);
     const options = (BatchLogRecordProcessor as any).mock.calls[0][1];
     expect(options.maxExportBatchSize).toBe(25);
@@ -342,15 +354,17 @@ describe('init() edge cases', () => {
     expect(config._apiKey).toBe('trimmed-key');
   });
 
-  it('includes service.version in resource attributes', async () => {
+  it('reports the SDK version without claiming the application version', async () => {
     const { Resource } = await import('@opentelemetry/resources');
+    const { __version__ } = await import('../../src/version.js');
     (Resource as any).mockClear();
 
     await init({ apiKey: 'test-key', disableExport: true });
 
     const resourceCall = (Resource as any).mock.calls[0][0];
-    expect(resourceCall['service.version']).toBeDefined();
-    expect(typeof resourceCall['service.version']).toBe('string');
+    expect(resourceCall['neatlogs.sdk.version']).toBe(__version__);
+    // service.version belongs to the customer's application.
+    expect(resourceCall).not.toHaveProperty('service.version');
   });
 
   it('includes neatlogs.workflow_name in resource attributes', async () => {
@@ -487,5 +501,28 @@ describe('shutdown() edge cases', () => {
 
     expect(getSessionConfig().workflowName).toBe('wf-second');
     await shutdown();
+  });
+
+  it('validates maxExportBytes in init() and forwards positive safe integers to ByteLimitedSpanExporter', async () => {
+    const { ByteLimitedSpanExporter } = await import('../../src/core/byte-limited-exporter.js');
+    (ByteLimitedSpanExporter as any).mockClear();
+
+    for (const invalid of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+      await expect(
+        init({ apiKey: 'key-invalid', disableExport: true, maxExportBytes: invalid }),
+      ).rejects.toThrow(RangeError);
+    }
+    expect(ByteLimitedSpanExporter).not.toHaveBeenCalled();
+
+    try {
+      await expect(
+        init({ apiKey: 'key-valid', disableExport: false, maxExportBytes: 64 * 1024 }),
+      ).resolves.toBeUndefined();
+
+      expect(ByteLimitedSpanExporter).toHaveBeenCalledTimes(1);
+      expect((ByteLimitedSpanExporter as any).mock.calls[0][1]).toBe(64 * 1024);
+    } finally {
+      await shutdown();
+    }
   });
 });

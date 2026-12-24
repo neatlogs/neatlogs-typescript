@@ -19,6 +19,8 @@ import {
 } from './media.js';
 import { DisabledUploadAuthority, type UploadAuthority } from './upload-authority.js';
 import { isHttpSpan } from './http-span.js';
+import { FILE_REVISION, confirmSourceFiles, withoutAbsolutePaths } from './code-location.js';
+import { CommitIdentity, VCS_REVISION, withoutRepositoryCredentials } from './vcs.js';
 import { captureExportSettled } from '../dataset/capture-scope.js';
 
 const MEDIA_RESOLUTION_CONCURRENCY = 4;
@@ -148,12 +150,44 @@ function maskedReadableSpan(span: ReadableSpan, data: Record<string, any>): Read
   };
 }
 
+function safeResource(resource: Resource): Resource {
+  // A file's revision only means something next to a span's path.
+  const { [FILE_REVISION]: revision, ...rest } = resource.attributes;
+  const attributes = withoutAbsolutePaths(rest);
+  return revision === undefined && attributes === rest ? resource : new Resource(attributes);
+}
+
+/** Spans without credentials or absolute paths, whichever provider's resource they carry. */
+async function exportableSpans(
+  spans: readonly ReadableSpan[],
+  commitIdentity: CommitIdentity,
+): Promise<ReadableSpan[]> {
+  const resources = spans.map((span) => safeResource(commitIdentity.applyTo(span.resource)));
+  const attributes = await confirmSourceFiles(
+    spans.map((span, index) => ({
+      attributes: withoutAbsolutePaths(withoutRepositoryCredentials(span.attributes)),
+      commit: resources[index].attributes[VCS_REVISION],
+    })),
+  );
+  return spans.map((span, index) =>
+    resources[index] === span.resource && attributes[index] === span.attributes
+      ? span
+      : (Object.create(span, {
+          resource: { value: resources[index], enumerable: true },
+          attributes: { value: attributes[index], enumerable: true },
+        }) as ReadableSpan),
+  );
+}
+
 export class FilteringExporter implements SpanExporter {
+  private readonly preparing = new Set<Promise<void>>();
+
   constructor(
     private readonly _delegate: SpanExporter,
     private readonly diagnostics?: DeliveryDiagnostics,
     private readonly uploadAuthority: UploadAuthority = new DisabledUploadAuthority(),
     private readonly _onPrepared?: (spans: readonly ReadableSpan[]) => void,
+    private readonly commitIdentity = new CommitIdentity({ env: {} }),
   ) {}
 
   export(spans: ReadableSpan[], resultCallback: (result: ExportResult) => void): void {
@@ -161,7 +195,7 @@ export class FilteringExporter implements SpanExporter {
       captureExportSettled(spans, prepared, result.code === ExportResultCode.SUCCESS);
       resultCallback(result);
     };
-    void mapWithConcurrency(spans, MEDIA_RESOLUTION_CONCURRENCY, async (span) => {
+    const work = mapWithConcurrency(spans, MEDIA_RESOLUTION_CONCURRENCY, async (span) => {
       if (isHttpSpan(span)) {
         discardPendingMedia(span as object);
         return { span: null, mediaReady: true };
@@ -207,14 +241,14 @@ export class FilteringExporter implements SpanExporter {
         span: maskedReadableSpan(span, maskedData),
         mediaReady,
       };
+    }).then(async (prepared) => {
+      const kept = prepared.filter((item): item is { span: ReadableSpan; mediaReady: boolean } => item.span !== null);
+      const spans = await exportableSpans(kept.map(({ span }) => span), this.commitIdentity);
+      return kept.map(({ mediaReady }, index) => ({ span: spans[index], mediaReady }));
     }).then(
       (prepared) => {
-        const filtered = prepared
-          .map((item) => item.span)
-          .filter((span): span is ReadableSpan => span !== null);
-        const mediaFailures = prepared.filter(
-          (item) => item.span !== null && !item.mediaReady,
-        ).length;
+        const filtered = prepared.map(({ span }) => span);
+        const mediaFailures = prepared.filter(({ mediaReady }) => !mediaReady).length;
         try {
           this._onPrepared?.(Object.freeze([...filtered]));
         } catch {
@@ -252,13 +286,17 @@ export class FilteringExporter implements SpanExporter {
         });
       },
     );
+    this.preparing.add(work);
+    void work.finally(() => this.preparing.delete(work));
   }
 
   async shutdown(): Promise<void> {
+    await Promise.all(this.preparing);
     return this._delegate.shutdown();
   }
 
   async forceFlush?(): Promise<void> {
+    await Promise.all(this.preparing);
     return this._delegate.forceFlush?.();
   }
 }

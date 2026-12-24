@@ -1,3 +1,5 @@
+import type { CommitIdentity } from './vcs.js';
+
 const VERIFICATION_MARKER_KEY = 'neatlogs.verification.marker';
 const MAX_VERIFICATION_MARKER_LENGTH = 128;
 
@@ -32,3 +34,19 @@ export function addVerificationMarkerResourceAttribute(
   if (marker) attributes[VERIFICATION_MARKER_KEY] = marker;
 }
 
+
+/** The `release` option, else NEATLOGS_RELEASE. */
+export function resolveRelease(release: string | undefined): string | undefined {
+  return (release ?? process.env.NEATLOGS_RELEASE ?? '').trim().slice(0, 1024) || undefined;
+}
+
+/** The release label and the running commit of the application's repository. */
+export function addReleaseResourceAttributes(
+  attributes: Record<string, string | number | boolean>,
+  release: string | undefined,
+  commitIdentity: CommitIdentity,
+): void {
+  const label = resolveRelease(release);
+  if (label) attributes['neatlogs.provenance.release'] = label;
+  Object.assign(attributes, commitIdentity.attributes());
+}

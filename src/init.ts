@@ -32,13 +32,22 @@ import {
   CompletionMarkerSpanProcessor,
   NeatlogsSpanProcessor,
 } from "./core/span-processor.js";
-import { addVerificationMarkerResourceAttribute } from "./core/resource.js";
+import {
+  addReleaseResourceAttributes,
+  addVerificationMarkerResourceAttribute,
+  resolveRelease,
+} from "./core/resource.js";
+import { applicationSourceFile } from "./core/code-location.js";
+import { CommitIdentity } from "./core/vcs.js";
 import { spanLimitsForCaptureEverything } from "./constants.js";
 import { getRegisteredClients } from "./core/client-registry.js";
 import { registerCaptureProvider } from './dataset/capture-scope.js';
 import { FilteringExporter } from "./core/filtering-exporter.js";
 import { capturePreparedSpans, clearDoctorCapture } from "./core/doctor-capture.js";
-import { ByteLimitedSpanExporter } from "./core/byte-limited-exporter.js";
+import {
+  ByteLimitedSpanExporter,
+  DEFAULT_MAX_EXPORT_BYTES,
+} from "./core/byte-limited-exporter.js";
 import { MaskingLogExporter } from "./core/masking-log-exporter.js";
 import { discardPendingMediaOwner } from "./core/media.js";
 import {
@@ -63,6 +72,7 @@ import { __version__ } from "./version.js";
 import { NeatlogsConfigurationError } from "./errors.js";
 import { DEFAULT_INGEST_ENDPOINT, exportQueueCapacity } from "./constants.js";
 import { runByDeadline } from "./core/deadline.js";
+import { useCompatibleProtobufWriter } from "./core/protobuf-runtime.js";
 import {
   DisabledUploadAuthority,
   isUploadAuthority,
@@ -71,6 +81,9 @@ import {
   type UploadAuthorityOption,
 } from "./core/upload-authority.js";
 import type { InitOptions } from "./types.js";
+import { resolveIngestBaseUrl, resolveInitEndpoint } from "./core/endpoint.js";
+import { otlpLogExporterConfig } from "./core/otlp-http-options.js";
+export { resolveIngestBaseUrl, resolveInitEndpoint };
 
 const logger = getLogger();
 
@@ -164,6 +177,7 @@ const INIT_OPTION_KEYS = new Set<keyof InitOptions>([
   "workflowName",
   "userId",
   "tags",
+  "release",
   "metadata",
   "debug",
   "disableExport",
@@ -180,38 +194,12 @@ const INIT_OPTION_KEYS = new Set<keyof InitOptions>([
   "version",
   "endpoint",
   "batchSize",
+  "maxExportBytes",
   "flushInterval",
   "piiEnabled",
   "piiSpanTypes",
   "uploadAuthority",
 ]);
-
-/** Explicit `endpoint` wins, then NEATLOGS_ENDPOINT, then the prod default. */
-export function resolveInitEndpoint(endpoint: string | undefined): string {
-  const explicit = (endpoint ?? "").trim();
-  if (explicit) return explicit;
-  const fromEnv = (process.env.NEATLOGS_ENDPOINT ?? "").trim();
-  return fromEnv || DEFAULT_INGEST_ENDPOINT;
-}
-
-/**
- * Parse a resolved ingest endpoint down to its base origin. The endpoint must
- * be a bare base URL or an OTLP traces URL ending in /v1/traces. Any other
- * path would be silently dropped by origin parsing and misroute telemetry, so
- * it is rejected instead (same contract as the python SDK).
- */
-export function resolveIngestBaseUrl(endpoint: string): string {
-  const parsed = new URL(endpoint.trim());
-  const path = parsed.pathname.replace(/\/+$/, "");
-  if (path !== "" && path !== "/v1/traces") {
-    throw new NeatlogsConfigurationError(
-      "INVALID_ENDPOINT",
-      "endpoint",
-      "endpoint must be a base URL or an OTLP traces URL ending in /v1/traces.",
-    );
-  }
-  return parsed.origin;
-}
 
 function validateInitOptions(options: InitOptions): void {
   const raw = options as Record<string, unknown>;
@@ -239,6 +227,12 @@ function validateInitOptions(options: InitOptions): void {
       options.sampleRate > 1)
   ) {
     throw new RangeError("sampleRate must be a finite number between 0 and 1.");
+  }
+  if (
+    options.maxExportBytes !== undefined &&
+    (!Number.isSafeInteger(options.maxExportBytes) || options.maxExportBytes <= 0)
+  ) {
+    throw new RangeError("maxExportBytes must be a positive safe integer");
   }
   if (
     options.uploadAuthority !== undefined &&
@@ -340,6 +334,7 @@ function initIdentity(options: InitOptions): InitIdentity {
     workflowName: _resolveWorkflowName(options.workflowName),
     userId: options.userId ?? null,
     tags: options.tags ?? [],
+    release: resolveRelease(options.release) ?? null,
     metadata: options.metadata ?? {},
     debug: options.debug ?? false,
     disableExport:
@@ -357,6 +352,7 @@ function initIdentity(options: InitOptions): InitIdentity {
     version: options.version ?? null,
     endpoint: resolveInitEndpoint(options.endpoint),
     batchSize: options.batchSize ?? 100,
+    maxExportBytes: options.maxExportBytes ?? DEFAULT_MAX_EXPORT_BYTES,
     flushInterval: options.flushInterval ?? 5,
     piiEnabled: options.piiEnabled ?? null,
     piiSpanTypes: options.piiSpanTypes ?? [],
@@ -414,6 +410,11 @@ function conflictingInit(): Promise<void> {
  * across concurrent callers and future asynchronous transports.
  */
 export function init(options: InitOptions = {}): Promise<void> {
+  // Only this synchronous call still has the application on its stack.
+  return startInit(options, applicationSourceFile());
+}
+
+function startInit(options: InitOptions, sourceFile: string | undefined): Promise<void> {
   let identity: InitIdentity;
   try {
     validateInitOptions(options);
@@ -428,7 +429,7 @@ export function init(options: InitOptions = {}): Promise<void> {
       : conflictingInit();
   }
   if (_lifecycleState === "closing" && _shutdownPromise) {
-    return _shutdownPromise.then(() => init(options));
+    return _shutdownPromise.then(() => startInit(options, sourceFile));
   }
   if (_lifecycleState === "running" || _initialized) {
     if (sameInitIdentity(_initIdentity, identity)) {
@@ -440,7 +441,7 @@ export function init(options: InitOptions = {}): Promise<void> {
 
   _lifecycleState = "initializing";
   _initIdentity = identity;
-  const current = Promise.resolve().then(() => _performInit(options));
+  const current = Promise.resolve().then(() => _performInit(options, sourceFile));
   _initPromise = current;
   void current.then(
     () => {
@@ -459,7 +460,11 @@ export function init(options: InitOptions = {}): Promise<void> {
   return current;
 }
 
-async function _performInit(options: InitOptions): Promise<void> {
+async function _performInit(
+  options: InitOptions,
+  sourceFile: string | undefined,
+): Promise<void> {
+  useCompatibleProtobufWriter();
   // A new runtime must not diagnose envelopes from a previous initialization.
   clearDoctorCapture();
   const sampleRate = options.sampleRate ?? 1.0;
@@ -540,9 +545,14 @@ async function _performInit(options: InitOptions): Promise<void> {
   // 9. Build OTel Resource
   const resourceAttrs: Record<string, string | number | boolean> = {
     [ATTR_SERVICE_NAME]: options.workflowName || "neatlogs-app",
-    "service.version": __version__,
+    "neatlogs.sdk.version": __version__,
     "neatlogs.workflow_name": resolvedWorkflowName,
   };
+  const commitIdentity = new CommitIdentity({
+    release: resolveRelease(options.release),
+    sourceFile,
+  });
+  addReleaseResourceAttributes(resourceAttrs, options.release, commitIdentity);
   if (options.doctorProbe) {
     resourceAttrs['neatlogs.doctor'] = true;
     resourceAttrs['neatlogs.doctor.version'] = 'v1';
@@ -596,6 +606,7 @@ async function _performInit(options: InitOptions): Promise<void> {
     ownAllSpans: _ownsTracerProvider,
     mediaUploadsAvailable: uploadAuthority.available,
     mediaUploadsUnavailableReason: uploadAuthority.unavailableReason,
+    commitIdentity,
   });
   provider.addSpanProcessor(_spanProcessor);
 
@@ -629,7 +640,7 @@ async function _performInit(options: InitOptions): Promise<void> {
             },
             compression: CompressionAlgorithm.GZIP,
           }),
-          undefined,
+          options.maxExportBytes,
           _deliveryDiagnostics,
           uploadAuthority,
         ));
@@ -638,6 +649,7 @@ async function _performInit(options: InitOptions): Promise<void> {
       _deliveryDiagnostics,
       uploadAuthority,
       options.diagnosticCapture ? capturePreparedSpans : undefined,
+      commitIdentity,
     );
 
     const batchSize = options.batchSize ?? 100;
@@ -692,11 +704,11 @@ async function _performInit(options: InitOptions): Promise<void> {
       const logsEndpoint = endpoint.endsWith("/v1/logs")
         ? endpoint
         : `${baseUrl}/v1/logs`;
-      const otlpLogExporter = new OTLPLogExporter({
+      const otlpLogExporter = new OTLPLogExporter(otlpLogExporterConfig({
         url: logsEndpoint,
         headers: resolvedKey ? { "x-api-key": resolvedKey } : undefined,
         compression: CompressionAlgorithm.GZIP,
-      });
+      }));
       const batchSize = options.batchSize ?? 100;
       logRecordProcessors.push(
         new ObservableBatchLogRecordProcessor(

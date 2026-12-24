@@ -49,7 +49,7 @@ export {
 
 // Instrumentation
 export { span, Span } from "./decorators/index.js";
-export { trace, setTraceOutput } from "./core/context.js";
+export { trace, setTraceInput, setTraceOutput } from "./core/context.js";
 export { log } from "./core/log.js";
 
 // Request-scoped session & end-user identity (per-request, not process-global).
@@ -161,6 +161,10 @@ export type {
 } from "./types.js";
 export type { DeliveryDiagnosticsSnapshot } from "./core/delivery-diagnostics.js";
 export type { FlushAllResult, FlushOutcome } from "./init.js";
+export {
+  ByteLimitedSpanExporter,
+  DEFAULT_MAX_EXPORT_BYTES,
+} from "./core/byte-limited-exporter.js";
 export {
   HttpUploadAuthority,
   DisabledUploadAuthority,

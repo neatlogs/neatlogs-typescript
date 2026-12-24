@@ -38,15 +38,24 @@ import {
 } from "./observable-batch-processors.js";
 import { getLogger } from "./logger.js";
 import { runWithFreshNeatlogsContext } from "./provider.js";
-import { addVerificationMarkerResourceAttribute } from "./resource.js";
+import {
+  addReleaseResourceAttributes,
+  addVerificationMarkerResourceAttribute,
+  resolveRelease,
+} from "./resource.js";
+import { applicationSourceFile } from "./code-location.js";
+import { CommitIdentity } from "./vcs.js";
 import {
   CompletionMarkerSpanProcessor,
   NeatlogsSpanProcessor,
 } from "./span-processor.js";
 import type { MaskFunction } from "../types.js";
 import { __version__ } from "../version.js";
-import { DEFAULT_INGEST_ENDPOINT, exportQueueCapacity } from "../constants.js";
+import { exportQueueCapacity } from "../constants.js";
 import { runByDeadline } from "./deadline.js";
+import { resolveIngestBaseUrl, resolveInitEndpoint } from "./endpoint.js";
+import { otlpLogExporterConfig } from "./otlp-http-options.js";
+import { useCompatibleProtobufWriter } from "./protobuf-runtime.js";
 import {
   DisabledUploadAuthority,
   resolveUploadAuthority,
@@ -60,8 +69,12 @@ export interface ClientOptions {
   workflowName: string;
   endpoint?: string;
   tags?: string[];
+  /** Deployed version, ideally the full git commit SHA. Falls back to NEATLOGS_RELEASE. */
+  release?: string;
   captureLogs?: boolean;
   batchSize?: number;
+  /** Maximum encoded OTLP byte budget per span export request. Defaults to 4 MiB. */
+  maxExportBytes?: number;
   flushInterval?: number;
   disableExport?: boolean;
   mask?: MaskFunction;
@@ -136,6 +149,7 @@ export class Client {
   private readonly diagnostics = new DeliveryDiagnostics();
 
   constructor(options: ClientOptions) {
+    useCompatibleProtobufWriter();
     const apiKey = (options.apiKey ?? "").trim();
     const workflowName = (options.workflowName ?? "").trim();
     const disableExport = options.disableExport ?? false;
@@ -156,21 +170,33 @@ export class Client {
         "sampleRate must be a finite number between 0 and 1.",
       );
     }
+    if (
+      options.maxExportBytes !== undefined &&
+      (!Number.isSafeInteger(options.maxExportBytes) ||
+        options.maxExportBytes <= 0)
+    ) {
+      throw new RangeError("maxExportBytes must be a positive safe integer");
+    }
 
     this.workflowName = workflowName;
     const resourceAttributes: Record<string, string | number | boolean> = {
       [ATTR_SERVICE_NAME]: workflowName,
-      "service.version": __version__,
+      "neatlogs.sdk.version": __version__,
       "neatlogs.workflow_name": workflowName,
     };
     if (options.tags?.length) {
       resourceAttributes["neatlogs.tags"] = options.tags.join(",");
     }
+    const commitIdentity = new CommitIdentity({
+      release: resolveRelease(options.release),
+      sourceFile: applicationSourceFile(),
+    });
+    addReleaseResourceAttributes(resourceAttributes, options.release, commitIdentity);
     addVerificationMarkerResourceAttribute(resourceAttributes);
     const resource = new Resource(resourceAttributes);
 
-    const endpoint = options.endpoint ?? DEFAULT_INGEST_ENDPOINT;
-    const baseUrl = new URL(endpoint).origin;
+    // Explicit endpoint wins, then NEATLOGS_ENDPOINT, then production, as in init().
+    const baseUrl = resolveIngestBaseUrl(resolveInitEndpoint(options.endpoint));
     const uploadAuthority = disableExport
       ? new DisabledUploadAuthority("export_disabled")
       : resolveUploadAuthority(
@@ -199,14 +225,13 @@ export class Client {
       mediaUploadsAvailable: uploadAuthority.available,
       mediaUploadsUnavailableReason: uploadAuthority.unavailableReason,
       mediaOwner: this,
+      commitIdentity,
     });
     this.tracerProvider.addSpanProcessor(this.spanProcessor);
     this.completionProcessor = null;
 
     if (!disableExport) {
-      const traceUrl = endpoint.endsWith("/v1/traces")
-        ? endpoint
-        : `${baseUrl}/v1/traces`;
+      const traceUrl = `${baseUrl}/v1/traces`;
       const exporter = new FilteringExporter(
         new ByteLimitedSpanExporter(
           options.spanExporter ??
@@ -215,12 +240,14 @@ export class Client {
               headers: { "x-api-key": apiKey },
               compression: CompressionAlgorithm.GZIP,
             }),
-          undefined,
+          options.maxExportBytes,
           this.diagnostics,
           uploadAuthority,
         ),
         this.diagnostics,
         uploadAuthority,
+        undefined,
+        commitIdentity,
       );
       const batchSize = options.batchSize ?? 100;
       this.tracerProvider.addSpanProcessor(
@@ -246,11 +273,11 @@ export class Client {
       ? [
           new ObservableBatchLogRecordProcessor(
             new MaskingLogExporter(
-              new OTLPLogExporter({
+              new OTLPLogExporter(otlpLogExporterConfig({
                 url: `${baseUrl}/v1/logs`,
                 headers: { "x-api-key": apiKey },
                 compression: CompressionAlgorithm.GZIP,
-              }),
+              })),
               options.mask,
               undefined,
               this.diagnostics,

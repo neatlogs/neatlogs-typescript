@@ -76,6 +76,12 @@ export interface InitOptions {
   userId?: string;
   /** Tags to attach to all spans. Must be string array. */
   tags?: string[];
+  /**
+   * The deployed version of your application, ideally its full git commit
+   * SHA. Falls back to NEATLOGS_RELEASE. A full SHA is also recorded as the
+   * running commit (`vcs.ref.head.revision`).
+   */
+  release?: string;
   /** Custom metadata to attach to all spans. */
   metadata?: Record<string, any>;
   /** Enable debug logging. Defaults to false. */
@@ -127,6 +133,8 @@ export interface InitOptions {
   endpoint?: string;
   /** Maximum spans per export batch. Defaults to 100. */
   batchSize?: number;
+  /** Maximum encoded OTLP byte budget per span export request. Defaults to 4 MiB. */
+  maxExportBytes?: number;
   /** Seconds between batch flushes. Defaults to 5. */
   flushInterval?: number;
   /** Override team-level PII redaction toggle. true = enable, false = disable. */

@@ -33,6 +33,12 @@ describe('barrel exports (src/index.ts)', () => {
     expect(new mod.TelemetryUploadError('prepare', 'test', false)).toBeInstanceOf(Error);
   });
 
+  it('should export ByteLimitedSpanExporter and DEFAULT_MAX_EXPORT_BYTES', async () => {
+    const mod = await import('../../src/index.js');
+    expect(typeof mod.ByteLimitedSpanExporter).toBe('function');
+    expect(mod.DEFAULT_MAX_EXPORT_BYTES).toBe(4 * 1024 * 1024);
+  });
+
   it('should export instrumentation functions', async () => {
     const mod = await import('../../src/index.js');
     expect(typeof mod.span).toBe('function');

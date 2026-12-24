@@ -21,7 +21,14 @@ import {
   SpanStatusCode,
   type Span,
 } from '@opentelemetry/api';
+import { fileURLToPath } from 'node:url';
 import { PromptContext, UserPromptContext, PromptTemplate, UserPromptTemplate } from '../prompt/template.js';
+import {
+  FILE_PATH,
+  FILE_REVISION,
+  codeLocationCaptureEnabled,
+  sourceFileAttributes,
+} from './code-location.js';
 import { registerMask } from './mask.js';
 import { applyEndUserAttributes } from './end-user.js';
 import { applySessionAttributes } from './session.js';
@@ -37,6 +44,7 @@ import {
   getActiveNeatlogsSpan,
   getNeatlogsActiveContext,
   getNeatlogsParentContext,
+  getCurrentTraceRoot,
   getNeatlogsRootSpan,
   getNeatlogsTracer,
   withNeatlogsSpan,
@@ -119,6 +127,29 @@ function assertNoHttpSpanKind(
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+function captureTraceCodeLocation(): Record<string, string | number | undefined> {
+  if (!codeLocationCaptureEnabled()) return {};
+  // Limit the stack to frames above the public API. A host can customize
+  // Error.prepareStackTrace, so source capture must remain best-effort.
+  try {
+    const holder: { stack?: string } = {};
+    Error.captureStackTrace(holder, trace);
+    const frame = typeof holder.stack === 'string' ? holder.stack.split('\n')[1] : undefined;
+    const source = frame?.match(/^\s*at (?:(.*?) \()?((?:file:\/\/|\/|[A-Za-z]:[\\/]).*):(\d+):\d+\)?$/);
+    if (!source) return {};
+
+    const [, functionName, location, line] = source;
+    const filename = location.startsWith('file:') ? fileURLToPath(location) : location;
+    return {
+      ...sourceFileAttributes(filename),
+      'neatlogs.code.line.number': Number(line),
+      ...(functionName ? { 'neatlogs.code.function.name': functionName } : {}),
+    };
+  } catch {
+    return {};
+  }
+}
 
 /**
  * Set standard and extra attributes on a span.
@@ -210,7 +241,7 @@ export function _finalizePromptCapture(
  */
 export function setTraceOutput(value: unknown): void {
   try {
-    const span = getNeatlogsRootSpan() ?? getActiveNeatlogsSpan();
+    const span = getCurrentTraceRoot();
     if (!span) return;
     const captured = captureMedia(
       span,
@@ -224,6 +255,30 @@ export function setTraceOutput(value: unknown): void {
   }
 }
 
+/**
+ * Declare the trace's input explicitly, on the trace ROOT span, for example
+ * the user's message when the root's own arguments are not a readable input.
+ * Stamped as `neatlogs.input.value`, which the backend reads before any
+ * derived input. No-op when called outside an active trace. Never throws.
+ *
+ * @param value - The value to show as the trace's input.
+ */
+export function setTraceInput(value: unknown): void {
+  try {
+    const span = getCurrentTraceRoot();
+    if (!span) return;
+    const captured = captureMedia(
+      span,
+      'neatlogs.input.value',
+      serializeObj(value),
+      'input',
+    );
+    span.setAttribute('neatlogs.input.value', safeJsonDumps(captured));
+  } catch (err) {
+    logger.warn(`[setTraceInput] failed to set trace input: ${err}`);
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Main trace() function
 // ---------------------------------------------------------------------------
@@ -233,6 +288,7 @@ export function setTraceOutput(value: unknown): void {
  *
  * Creates an OTel span, optionally sets prompt template/variable context,
  * and executes the provided callback within the span.
+ * Records the call site's source location when the runtime supplies it.
  *
  * **Session-Aware Trace Creation:**
  * - If a session id is resolved (per-call `sessionId` or the request-scoped
@@ -388,11 +444,23 @@ export async function trace<T>(
   // Collect extra attributes (non-standard option keys)
   // ---------------------------------------------------------------------------
 
-  const extraAttributes: Record<string, any> = { ...(explicitAttributes ?? {}) };
+  const extraAttributes: Record<string, any> = { ...explicitAttributes };
   for (const [key, value] of Object.entries(extraOptions)) {
     if (!KNOWN_OPTION_KEYS.has(key)) {
       extraAttributes[key] = value;
     }
+  }
+  // Caller attributes take priority when the span's attribute budget is limited.
+  const location = captureTraceCodeLocation();
+  if (FILE_PATH in extraAttributes || 'code.file.path' in extraAttributes) delete location[FILE_REVISION];
+  for (const [key, value] of Object.entries(location)) {
+    if (!(key in extraAttributes)) {
+      extraAttributes[key] = value;
+    }
+  }
+  const sourceFile = extraAttributes[FILE_PATH];
+  if (!('neatlogs.code.namespace' in extraAttributes) && typeof sourceFile === 'string' && sourceFile) {
+    extraAttributes['neatlogs.code.namespace'] = sourceFile.replace(/\.[^./\\]+$/, '');
   }
 
   // End-user belongs to the trace root only. This trace() call is a root when it
