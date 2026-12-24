@@ -15,6 +15,7 @@ import {
   trace as otelTrace,
   type Context,
   type Span,
+  type SpanContext,
   type SpanOptions,
   type Tracer,
   type TracerProvider,
@@ -192,18 +193,55 @@ export function getActiveNeatlogsSpan(): Span | undefined {
   return otelTrace.getSpan(getNeatlogsActiveContext());
 }
 
+function isValidSpanContext(spanContext: SpanContext | undefined): boolean {
+  if (!spanContext) return false;
+  if (typeof otelTrace.isSpanContextValid === 'function') {
+    return otelTrace.isSpanContextValid(spanContext);
+  }
+  return (
+    typeof spanContext.traceId === 'string' &&
+    spanContext.traceId.length > 0 &&
+    spanContext.traceId !== '00000000000000000000000000000000' &&
+    typeof spanContext.spanId === 'string' &&
+    spanContext.spanId.length > 0 &&
+    spanContext.spanId !== '0000000000000000'
+  );
+}
+
+/** True when `span` carries a valid OpenTelemetry SpanContext. */
+export function isValidNeatlogsSpan(span: Span | undefined): span is Span {
+  if (!span || typeof span.spanContext !== 'function') return false;
+  return isValidSpanContext(span.spanContext());
+}
+
+/**
+ * True when `ctx` carries a valid parent SpanContext (recording local span,
+ * already-ended local span, `wrapSpanContext(...)`, or extracted remote W3C
+ * `NonRecordingSpan`). Matches OpenTelemetry `Tracer.startSpan()` parenting.
+ */
+export function hasValidNeatlogsParent(
+  ctx: Context = getNeatlogsActiveContext(),
+): boolean {
+  const spanContext =
+    typeof otelTrace.getSpanContext === 'function'
+      ? otelTrace.getSpanContext(ctx)
+      : otelTrace.getSpan(ctx)?.spanContext?.();
+  return isValidSpanContext(spanContext);
+}
+
 /**
  * Return the trace-ROOT Neatlogs span, or undefined when no trace is active.
  *
  * Unlike {@link getActiveNeatlogsSpan} (innermost), this is the outermost span
  * of the current trace — the one the backend derives trace-level output from
  * (`parent_span_id=''`). It is stashed on the private context the first time a
- * span becomes active, so nested calls still resolve to the root.
+ * valid span becomes active, so nested calls still resolve to the root.
  */
 export function getNeatlogsRootSpan(): Span | undefined {
-  return getNeatlogsActiveContext().getValue(NEATLOGS_ROOT_SPAN_KEY) as
+  const root = getNeatlogsActiveContext().getValue(NEATLOGS_ROOT_SPAN_KEY) as
     | Span
     | undefined;
+  return isValidNeatlogsSpan(root) ? root : undefined;
 }
 
 // Shared across bundles: a handler from `neatlogs/langchain` must be found by setTraceInput() from `neatlogs`.
@@ -233,14 +271,19 @@ export function claimCallbackRoot(span: Span): void {
  * active Client (or `init()`) recorded it: another project's trace must never receive this value.
  */
 export function getCurrentTraceRoot(): Span | undefined {
-  const root = getNeatlogsRootSpan() ?? getActiveNeatlogsSpan();
+  const active = getActiveNeatlogsSpan();
+  const root =
+    getNeatlogsRootSpan() ??
+    (isValidNeatlogsSpan(active) ? active : undefined);
   // A local root decides alone, even when it is sampled out: an enclosing callback run is another trace.
   // Only without one, or below a parent in another service, can the root be a callback's.
   if (root && !root.spanContext().isRemote) return root.isRecording() ? root : undefined;
   const owner = getNeatlogsProvider();
   for (const lookup of callbackRootLookups) {
     const found = lookup();
-    if (found?.isRecording() && callbackRootOwners.get(found) === owner) return found;
+    if (isValidNeatlogsSpan(found) && found.isRecording() && callbackRootOwners.get(found) === owner) {
+      return found;
+    }
   }
   return undefined;
 }
@@ -300,10 +343,18 @@ export function withNeatlogsSpan<T>(
 ): T {
   const base = baseContext ?? getNeatlogsActiveContext();
   let ctx = otelTrace.setSpan(base, span);
-  // The first span activated in a context with no root recorded IS the root of
-  // this trace; remember it so descendants (setTraceOutput) can target it.
-  if (base.getValue(NEATLOGS_ROOT_SPAN_KEY) === undefined) {
-    ctx = ctx.setValue(NEATLOGS_ROOT_SPAN_KEY, rootSpan ?? span);
+  // The first valid span activated in a context with no valid root recorded IS
+  // the root of this trace; remember it so descendants (setTraceOutput) can
+  // target it. Ignore INVALID_SPAN_CONTEXT spans (e.g. from preInitTracer) and
+  // allow a valid span to replace any invalid stored root.
+  const existingRoot = base.getValue(NEATLOGS_ROOT_SPAN_KEY) as Span | undefined;
+  const candidateRoot = isValidNeatlogsSpan(rootSpan) ? rootSpan : span;
+  if (!isValidNeatlogsSpan(existingRoot)) {
+    if (isValidNeatlogsSpan(candidateRoot)) {
+      ctx = ctx.setValue(NEATLOGS_ROOT_SPAN_KEY, candidateRoot);
+    } else if (existingRoot !== undefined) {
+      ctx = ctx.deleteValue(NEATLOGS_ROOT_SPAN_KEY);
+    }
   }
   return privateContextStorage.run(ctx, fn);
 }

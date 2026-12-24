@@ -33,8 +33,9 @@ import { applySessionAttributes } from './session.js';
 import { applyEndUserAttributes } from './end-user.js';
 import {
   getNeatlogsTracer,
+  getNeatlogsActiveContext,
   getNeatlogsParentContext,
-  getActiveNeatlogsSpan,
+  hasValidNeatlogsParent,
   withNeatlogsSpan,
 } from './provider.js';
 import { getActiveClient } from './active-client.js';
@@ -116,37 +117,36 @@ export function bindSpanToAutoRoot(child: Span, root: Span | undefined): Span {
  * `llm.invoke()` fires the LLM callback with no chain above it; a standalone
  * tool/retriever similarly), the span it creates is parentless and non-root, so
  * the backend can't anchor the trace and it never renders. Call this when there
- * is no LangChain parent: if the kind is non-root and nothing is actively
- * recording in `baseCtx`, it opens a WORKFLOW root and returns it plus the
+ * is no LangChain parent: if the kind is non-root and `baseCtx` carries no valid
+ * parent span context, it opens a WORKFLOW root and returns it plus the
  * child context to create the span in. The caller MUST end the returned
  * `root` after the child span ends (see {@link endAutoRoot}).
  *
- * Returns `{ root, ctx }` when a root was opened, or `{ root: undefined, ctx: baseCtx }`
- * when no auto-root is needed (root-eligible kind, already-recording parent, or
- * disabled).
+ * Returns `{ root, ctx }` when a root was opened, or `{ root: undefined, ctx }`
+ * when no auto-root is needed (root-eligible kind, valid parent span context in
+ * `baseCtx`, or disabled).
  */
 export function maybeOpenAutoRoot(
   tracer: Tracer,
   kind: string,
-  baseCtx: Context,
+  baseCtx?: Context,
 ): { root: Span | undefined; ctx: Context } {
+  const ctx = baseCtx ?? getNeatlogsActiveContext();
   const k = String(kind ?? '').toLowerCase();
-  // A foreign provider's span must never count as our parent.
-  const existing = getActiveNeatlogsSpan();
   if (
     !autoRootEnabled() ||
     ROOT_KINDS.has(k) ||
-    (existing !== undefined && existing.isRecording())
+    hasValidNeatlogsParent(ctx)
   ) {
-    return { root: undefined, ctx: baseCtx };
+    return { root: undefined, ctx };
   }
   const root = tracer.startSpan(
     resolveRootWorkflowName(),
     { attributes: { 'neatlogs.span.kind': 'workflow', 'neatlogs.auto_root': true } },
-    baseCtx,
+    ctx,
   );
   stampRootIdentity(root);
-  return { root, ctx: otelTrace.setSpan(baseCtx, root) };
+  return { root, ctx: otelTrace.setSpan(ctx, root) };
 }
 
 /** End an auto-root opened by {@link maybeOpenAutoRoot}. Safe on undefined. */
@@ -170,11 +170,9 @@ class AutoRootTracer implements Tracer {
     ).toLowerCase();
 
     // Parent from our private context, never the foreign global.
-    const hasExplicitContext = context !== undefined;
     const ctx = context ?? getNeatlogsParentContext();
-    const parent = getActiveNeatlogsSpan();
-    const isParentless =
-      !hasExplicitContext && !(parent !== undefined && parent.isRecording());
+    const hasParent = hasValidNeatlogsParent(ctx);
+    const isParentless = !hasParent;
     const needsRoot =
       autoRootEnabled() &&
       !ROOT_KINDS.has(kind) &&

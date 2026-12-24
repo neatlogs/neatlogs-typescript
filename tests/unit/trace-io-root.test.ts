@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import { trace as otelTrace, TraceFlags } from '@opentelemetry/api';
+import { INVALID_SPAN_CONTEXT, trace as otelTrace, TraceFlags } from '@opentelemetry/api';
 import { NodeTracerProvider } from '@opentelemetry/sdk-trace-node';
 import { InMemorySpanExporter, SimpleSpanProcessor } from '@opentelemetry/sdk-trace-base';
 import { Annotation, END, START, StateGraph } from '@langchain/langgraph';
@@ -170,5 +170,88 @@ describe('trace input and output reach the root', () => {
     if (framework === 'LangGraph') await graphCalling(inside).invoke({ text: 'x' }, { callbacks: [langchainHandler()] });
     else await agentRun(openaiAgentsProcessor(), 'trace_sampled', inside);
     expect(declared(exporter)).toEqual([expect.stringContaining('of the run')]);
+  });
+
+  it.each(['LangGraph', 'OpenAI Agents'])('still finds a %s root inside an INVALID_SPAN_CONTEXT wrapper while no-oping outside it', async (framework) => {
+    const invalid = otelTrace.wrapSpanContext(INVALID_SPAN_CONTEXT);
+    const inside = () => {
+      setTraceInput('invalid-wrapper-input');
+      setTraceOutput('invalid-wrapper-output');
+    };
+    await withNeatlogsSpan(invalid, async () => {
+      setTraceInput('ignored-outside-run');
+      setTraceOutput('ignored-outside-run');
+      if (framework === 'LangGraph') await graphCalling(inside).invoke({ text: 'x' }, { callbacks: [langchainHandler()] });
+      else await agentRun(openaiAgentsProcessor(), 'trace_invalid_outer', inside);
+    });
+    expect(carriers()).toEqual([
+      {
+        root: true,
+        input: expect.stringContaining('invalid-wrapper-input'),
+        output: expect.stringContaining('invalid-wrapper-output'),
+      },
+    ]);
+  });
+
+  it('keeps trace input/output, session identity, and per-call mask together on a streaming auto-root', async () => {
+    const spans = new InMemorySpanExporter();
+    const client = new Client({ apiKey: 'test-key', workflowName: 'stream-harmony', spanExporter: spans });
+    let maskCallsOnRoot = 0;
+    const perCallMask = (data: Record<string, any>) => {
+      if (!data.parent_span_id && data.name !== 'neatlogs.trace.complete') {
+        maskCallsOnRoot += 1;
+      }
+      const attrs = { ...(data.attributes ?? {}) };
+      if (typeof attrs['neatlogs.input.value'] === 'string') {
+        attrs['neatlogs.input.value'] = attrs['neatlogs.input.value'].replace('secret-q', '[MASKED]');
+      }
+      if (typeof attrs['neatlogs.session.name'] === 'string') {
+        attrs['neatlogs.session.name'] = attrs['neatlogs.session.name'].replace('Private', '[MASKED]');
+      }
+      return { ...data, attributes: attrs };
+    };
+
+    try {
+      await client.activate(async () => {
+        const answer = span(
+          {
+            name: 'answer',
+            kind: 'TOOL',
+            sessionId: '  sess-stream-1  ',
+            sessionName: 'Private Support Thread',
+            mask: perCallMask,
+          },
+          async function* () {
+            setTraceInput('secret-q');
+            yield 'chunk-1';
+            setTraceOutput('final-answer');
+          },
+        );
+        for await (const _ of answer()) { /* drain stream */ }
+      });
+      await client.flush();
+
+      const finished = spans.getFinishedSpans();
+      const root = finished.find((s) => !s.parentSpanId && s.name !== 'neatlogs.trace.complete');
+      const child = finished.find((s) => s.name === 'answer');
+      const marker = finished.find((s) => s.name === 'neatlogs.trace.complete');
+
+      expect(root).toBeDefined();
+      expect(child).toBeDefined();
+      expect(marker).toBeDefined();
+      expect(maskCallsOnRoot).toBe(1);
+      expect(root?.attributes['neatlogs.input.value']).toBe(JSON.stringify('[MASKED]'));
+      expect(root?.attributes['neatlogs.trace.output']).toBe(JSON.stringify('final-answer'));
+      expect(root?.attributes['neatlogs.session.id']).toBe('sess-stream-1');
+      expect(root?.attributes['neatlogs.session.name']).toBe('[MASKED] Support Thread');
+      expect(child?.attributes['neatlogs.input.value']).toBeUndefined();
+      expect(child?.attributes['neatlogs.trace.output']).toBeUndefined();
+      expect(child?.attributes['neatlogs.session.id']).toBeUndefined();
+      expect(child?.attributes['neatlogs.session.name']).toBeUndefined();
+      expect(marker?.attributes['neatlogs.session.id']).toBe('sess-stream-1');
+      expect(marker?.attributes['neatlogs.session.name']).toBe('[MASKED] Support Thread');
+    } finally {
+      await client.shutdown();
+    }
   });
 });

@@ -618,23 +618,33 @@ describe('NeatlogsSpanProcessor', () => {
         getTracer: () => ({ startSpan: mockStartSpan }),
       } as any);
 
+      const identityAttrs = {
+        'neatlogs.session.id': 'conversation-123',
+        'neatlogs.session.name': 'Billing Triage',
+        'neatlogs.session.parent_id': 'conversation-parent',
+        'neatlogs.session.feature.name': 'copilot',
+        'neatlogs.session.entry_point': 'api',
+        'neatlogs.end_user.id': 'user-456',
+        'neatlogs.end_user.metadata': '{"plan":"pro"}',
+      };
+      mockNormalize.mockReturnValueOnce({
+        'neatlogs.span.kind': 'llm',
+        'neatlogs.llm.model_name': 'gpt-4o',
+        'neatlogs.llm.token_count.total': 100,
+        ...identityAttrs,
+      });
+
       const span = makeMockSpan({
         name: 'root-span',
         parentSpanId: undefined,
-        attributes: {
-          'neatlogs.session.id': 'conversation-123',
-          'neatlogs.session.parent_id': 'conversation-parent',
-          'neatlogs.session.feature.name': 'copilot',
-          'neatlogs.session.entry_point': 'api',
-          'neatlogs.end_user.id': 'user-456',
-          'neatlogs.end_user.metadata': '{"plan":"pro"}',
-        },
+        attributes: { ...identityAttrs },
       });
 
       processor.onEnd(span);
       await processor.forceFlush();
 
       expect(mockSetAttribute).toHaveBeenCalledWith('neatlogs.session.id', 'conversation-123');
+      expect(mockSetAttribute).toHaveBeenCalledWith('neatlogs.session.name', 'Billing Triage');
       expect(mockSetAttribute).toHaveBeenCalledWith(
         'neatlogs.session.parent_id',
         'conversation-parent',
@@ -645,6 +655,74 @@ describe('NeatlogsSpanProcessor', () => {
       expect(mockSetAttribute).toHaveBeenCalledWith('neatlogs.end_user.metadata', '{"plan":"pro"}');
 
       _setNeatlogsProvider(null);
+    });
+
+    it('should copy post-mask identity attributes and omit deleted or non-string redacted fields on completion marker', async () => {
+      const mockSetAttribute = vi.fn();
+      const mockStartSpan = vi.fn().mockReturnValue({
+        setAttribute: mockSetAttribute,
+        end: vi.fn(),
+      });
+
+      _setNeatlogsProvider({
+        getTracer: () => ({ startSpan: mockStartSpan }),
+      } as any);
+
+      const identityAttrs = {
+        'neatlogs.session.id': 'conversation-123',
+        'neatlogs.session.name': 'Raw Secret Title',
+        'neatlogs.session.parent_id': 'raw-parent',
+        'neatlogs.session.feature.name': 'raw-feature',
+        'neatlogs.session.entry_point': 'raw-entry',
+      };
+      mockNormalize.mockReturnValueOnce({
+        'neatlogs.span.kind': 'workflow',
+        ...identityAttrs,
+      });
+
+      const maskedProcessor = new NeatlogsSpanProcessor({
+        mask: (data) => {
+          const attrs = { ...data.attributes };
+          attrs['neatlogs.session.name'] = '[MASKED]';
+          delete attrs['neatlogs.session.parent_id'];
+          attrs['neatlogs.session.feature.name'] = null;
+          attrs['neatlogs.session.entry_point'] = 12345;
+          return { ...data, attributes: attrs };
+        },
+      });
+
+      const span = makeMockSpan({
+        name: 'root-span',
+        parentSpanId: undefined,
+        attributes: { ...identityAttrs },
+      });
+
+      try {
+        maskedProcessor.onEnd(span);
+        await maskedProcessor.forceFlush();
+
+        expect(mockSetAttribute).toHaveBeenCalledWith('neatlogs.session.id', 'conversation-123');
+        expect(mockSetAttribute).toHaveBeenCalledWith('neatlogs.session.name', '[MASKED]');
+        expect(mockSetAttribute).not.toHaveBeenCalledWith(
+          'neatlogs.session.name',
+          'Raw Secret Title',
+        );
+        expect(mockSetAttribute).not.toHaveBeenCalledWith(
+          'neatlogs.session.parent_id',
+          expect.anything(),
+        );
+        expect(mockSetAttribute).not.toHaveBeenCalledWith(
+          'neatlogs.session.feature.name',
+          expect.anything(),
+        );
+        expect(mockSetAttribute).not.toHaveBeenCalledWith(
+          'neatlogs.session.entry_point',
+          expect.anything(),
+        );
+      } finally {
+        await maskedProcessor.shutdown();
+        _setNeatlogsProvider(null);
+      }
     });
   });
 
