@@ -212,6 +212,20 @@ describe('doctor CLI', () => {
     });
   });
 
+  it('reports an endpoint path that init rejects as an invalid endpoint', async () => {
+    const value = io({ NEATLOGS_API_KEY: 'private-key', NEATLOGS_ENDPOINT: 'https://ingest.example.com/proxy' });
+    const fetch = vi.fn();
+    const code = await runDoctorCli(['doctor', '--probe', '--json'], { ...value.overrides, fetch });
+    expect(code).toBe(3);
+    expect(fetch).not.toHaveBeenCalled();
+    expect(JSON.parse(value.output[0]!)).toMatchObject({
+      status: 'fail', first_failure: 'ENDPOINT_INVALID',
+      checks: expect.arrayContaining([expect.objectContaining({
+        reason_code: 'ENDPOINT_INVALID', remediation_code: 'SET_ENDPOINT',
+      })]),
+    });
+  });
+
   it('exports through the normal trace pipeline and verifies the exact trace', async () => {
     const value = io({ NEATLOGS_API_KEY: 'private-key', NEATLOGS_ENDPOINT: 'http://localhost:4100' });
     const fixture = successfulProbeFixture();
