@@ -1085,10 +1085,13 @@ function finishLlmSpan(
   if (usage) {
     if (usage.input != null) span.setAttribute('neatlogs.llm.token_count.prompt', usage.input);
     if (usage.output != null) span.setAttribute('neatlogs.llm.token_count.completion', usage.output);
-    const total = usage.totalTokens ?? ((usage.input ?? 0) + (usage.output ?? 0));
-    if (total) span.setAttribute('neatlogs.llm.token_count.total', total);
-    if (usage.cacheRead) span.setAttribute('neatlogs.llm.token_count.cache_read', usage.cacheRead);
-    if (usage.cacheWrite) span.setAttribute('neatlogs.llm.token_count.cache_write', usage.cacheWrite);
+    // A reported 0 is a count, not a missing value: pi-ai leaves these undefined when
+    // the provider did not report them, so `!= null` is what separates the two.
+    if (usage.totalTokens != null) span.setAttribute('neatlogs.llm.token_count.total', usage.totalTokens);
+    else if (usage.input != null && usage.output != null)
+      span.setAttribute('neatlogs.llm.token_count.total', usage.input + usage.output);
+    if (usage.cacheRead != null) span.setAttribute('neatlogs.llm.token_count.cache_read', usage.cacheRead);
+    if (usage.cacheWrite != null) span.setAttribute('neatlogs.llm.token_count.cache_write', usage.cacheWrite);
 
     // pi-ai prices the call itself against its model registry — carry that exact
     // figure through rather than letting the backend re-derive it from tokens.
